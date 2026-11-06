@@ -10,6 +10,7 @@ from collections import OrderedDict
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import aiohttp
 
@@ -107,6 +108,9 @@ class APIAuditor:
         self._provider_found_count: dict[str, int] = {}
         self._processed_since_save = 0
         self._checkpoint_saving = False
+        # Items that could not be read during this run. Surfaced by
+        # print_summary so a scan never silently drops inputs.
+        self.skipped_items: list[str] = []
         self.since_dt = None
         if args.since_checkpoint and progress.checkpoint_timestamp:
             self.since_dt = parse_iso8601(progress.checkpoint_timestamp)
@@ -137,6 +141,11 @@ class APIAuditor:
     async def __aexit__(self, exc_type, exc_val, exc_tb):
         if self.session:
             await self.session.close()
+
+    def _note_skipped(self, identifier: str, reason: str) -> None:
+        """Record an item that could not be read (counted and logged for the report)."""
+        self.skipped_items.append(identifier)
+        logger.warning("Skipping %s — %s", identifier, reason)
 
     # ------------------------------------------------------------------
     # Stats
@@ -376,7 +385,10 @@ class APIAuditor:
             return self._content_cache[cache_key]
         self._content_cache_misses += 1
 
-        url = f"https://api.github.com/repos/{repo_full_name}/contents/{path}"
+        # The path goes into the URL verbatim, so #, ? and % must be
+        # percent-encoded — otherwise the API returns 404 and the caller
+        # would silently skip a file whose secrets can never be verified.
+        url = f"https://api.github.com/repos/{repo_full_name}/contents/{quote(path)}"
         data = await self.request_with_retry(url)
         if not data or "content" not in data:
             return None
@@ -623,7 +635,7 @@ class APIAuditor:
             try:
                 content = file_path.read_text(encoding="utf-8", errors="ignore")
             except Exception as exc:
-                logger.debug("Failed to read %s: %s", file_path, exc)
+                self._note_skipped(str(file_path), f"could not read file ({exc})")
                 async with self.lock:
                     for provider_name, _pattern_obj in compiled:
                         self.progress.mark_processed(f"{provider_name}/{file_path}")
@@ -956,7 +968,14 @@ class APIAuditor:
                     return
 
             content = await self.get_file_content(repo, path, blob_sha)
+            if content is None:
+                # A failed fetch is usually transient or a fixable URL problem.
+                # Do NOT mark the item processed — a resume must retry it,
+                # otherwise the skip is invisible forever.
+                self._note_skipped(identifier, "could not fetch file contents")
+                return
             if not content:
+                # Readable but empty: nothing to match, safe to mark done.
                 async with self.lock:
                     self.progress.mark_processed(identifier)
                 return
@@ -1175,7 +1194,9 @@ class APIAuditor:
             diff_text = await self._git_show(dir_path, sha)
             if diff_text is None:
                 # Unreadable commit: mark it done for every provider that wanted
-                # it, so a resume does not retry a broken commit.
+                # it, so a resume does not retry a broken commit. Still logged
+                # and counted — the user must know coverage is incomplete.
+                self._note_skipped(sha, "could not read commit diff")
                 async with self.lock:
                     for _idx, provider_name in targets:
                         self.progress.mark_processed(f"{provider_name}/git-history/{sha}")

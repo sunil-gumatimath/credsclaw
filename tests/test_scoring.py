@@ -67,3 +67,14 @@ def test_confidence_score_empty_input_is_low():
     """Empty key with no context should score very low (well below threshold)."""
     score = calculate_confidence_score("", "", False)
     assert score < 30.0, f"Expected score < 30 for empty input, got {score}"
+
+
+def test_diversity_score_reaches_full_points():
+    """Highly diverse secret strings should receive the full 10.0 diversity points and score high."""
+    import string
+
+    chars = string.ascii_letters + string.digits
+    key = "sk-" + "".join(chars[:48])
+    context = "export OPENAI_API_KEY=sk-abc authorization secret token api_key"
+    score = calculate_confidence_score(key, context, is_noise=False)
+    assert score >= 90.0

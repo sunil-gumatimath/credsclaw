@@ -473,12 +473,12 @@ tests/                          # Module-scoped test files
 ├── test_provider_formats.py    # Per-provider format fixtures + cross-provider overlap
 ├── test_scoring.py             # Scoring, masking, fingerprinting tests
 ├── test_config.py              # Config loading, merging, and boolean coercion
-├── test_cli.py                 # CLI parsing and pre-commit hook tests
-├── test_exporter.py            # HTML export and format tests
-├── test_fixes.py               # Regression tests for fixes and security patches
+├── test_cli.py                 # CLI parsing, gatekeeper flags, and argument validation
+├── test_exporter.py            # JSON, CSV, TXT, HTML, SARIF export, and encryption tests
 ├── test_main.py                # Entry-point / CI exit-code tests
 ├── test_tracker.py             # Checkpoint/resume state, dedupe, occurrence tests
 ├── test_utils.py               # Date-parsing and timestamp helper tests
+├── test_validator.py           # Live API validation, SSRF guard, and fan-out tests
 └── test_scanner.py             # Noise/allow/deny filtering, checkpoints, git history, single-pass + resume equivalence, content cache
 ```
 
@@ -595,7 +595,7 @@ Two deliberate choices worth knowing before you widen either scope:
 - **Single Responsibility** — each module has one concern (scoring, validation, export…)
 - **No Circular Imports** — layered flow centered on `scanner` (`cli/config → scanner → validator/exporter/tracker`), with shared `utils`/`patterns`/`scoring` underneath
 - **Async First** — `asyncio.gather` + `Semaphore` for parallel provider scans
-- **Test Coverage** — 213 tests, ~66% overall. `patterns.py` is at 100% and `tracker.py` at 93%; `validator.py` (~31%) and `exporter.py` (~41%) remain thin, since exercising live-validation paths needs mocked HTTP and the exporters have many output-shape branches. `scanner.py` sits at ~58% — the GitHub search paths still need mocked API responses.
+- **Test Coverage** — 246 tests, ~79% overall. `patterns.py`, `exporter.py`, and `validator.py` are at 100%; `tracker.py` is at 92%, and `scoring.py` is at 91%.
 
 ---
 
@@ -662,6 +662,10 @@ Because `audit_local_tree()` walks the directory once, reads each file once, and
 **Q: `--resume` says it worked but nothing was skipped. Why?**
 
 `--resume` only skips work whose identifier is in the checkpoint, so every scan mode must record one per processed item. Code-search mode previously recorded identifiers only on its early-return paths (unreadable file, already-processed) and not after a successful scan, so a resumed code scan re-fetched every file. If you hit this, delete the checkpoint (`--checkpoint-file`) and re-run; the fix ships in all four modes now.
+
+**Q: The summary says items were skipped. What does my report miss?**
+
+Any file or commit that could not be read (GitHub contents fetch failed, unreadable local file, `git show` timeout) is logged at warning level and counted in the summary — a scan never silently drops inputs. Files that fail to fetch in code-search mode are *not* marked processed, so a subsequent `--resume` retries them. Local files and git commits that fail are marked processed (sticky local errors and broken commits are not retried forever), but they are still counted and listed in the summary. Findings from failed items are missing from that run's report.
 
 ---
 

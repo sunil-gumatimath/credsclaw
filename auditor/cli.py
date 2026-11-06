@@ -309,6 +309,15 @@ def parse_args(argv: list[str] | None = None, config: dict | None = None) -> arg
     # Early numeric validation
     _validate_numeric_args(args, parser)
 
+    # Enum flags: values coming from the YAML config are injected as parser
+    # defaults and bypass argparse's choices check, so verify them here too.
+    if args.mode not in ("code", "commits", "local", "git-history"):
+        parser.error(f"invalid mode: {args.mode!r}")
+    if args.output_format not in ("json", "csv", "txt", "html", "sarif"):
+        parser.error(f"invalid output_format: {args.output_format!r}")
+    if args.sort not in ("indexed",):
+        parser.error(f"invalid sort: {args.sort!r}")
+
     # Validate providers
     if args.providers:
         selected = [p.strip().lower() for p in args.providers.split(",") if p.strip()]

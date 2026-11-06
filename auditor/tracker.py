@@ -220,19 +220,16 @@ class ProgressTracker:
         self._processed_persisted = set(self.processed)
 
     @staticmethod
-    def _atomic_write(path: Path, data: str, append: bool = False) -> None:
+    def _atomic_write(path: Path, data: str) -> None:
         """Write *data* to *path*, replacing it atomically.
 
-        For appends the temporary file is seeded with the existing contents
-        first, so the replace stays atomic and a crash mid-write cannot leave a
-        half-written sidecar.
+        The temporary file lives in the same directory so ``os.replace`` is a
+        same-filesystem rename and a crash mid-write cannot leave a
+        half-written file behind.
         """
         tmp_fd, tmp_path = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
         try:
             with os.fdopen(tmp_fd, "w", encoding="utf-8") as f:
-                if append and path.exists():
-                    with open(path, encoding="utf-8") as existing:
-                        f.write(existing.read())
                 f.write(data)
             os.replace(tmp_path, str(path))
             # Restrict checkpoint to owner-only (contains key hashes/masks).

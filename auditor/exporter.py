@@ -44,7 +44,14 @@ def _secure_write(path: Path, data: bytes) -> None:
             logger.warning("Output path %s is outside current directory %s", resolved, cwd)
     except Exception:
         pass
-    path.write_bytes(data)
+    # Create with owner-only permissions from the start — the previous
+    # create-then-chmod sequence left the file world-readable (umask 022)
+    # for the moment between write and chmod.
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    fd = os.open(str(path), flags, 0o600)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(data)
+    # Best effort: covers existing files that kept looser permissions.
     with contextlib.suppress(OSError):
         os.chmod(path, 0o600)
 
@@ -464,6 +471,14 @@ def export_sarif_results(
 
 def print_summary(auditor) -> None:
     """Print a summary of findings by provider, severity, and repo."""
+    skipped = getattr(auditor, "skipped_items", [])
+    if skipped:
+        logger.warning(
+            "%s item(s) could not be read and were skipped — findings from them are missing from this report",
+            len(skipped),
+        )
+        for item in skipped[:5]:
+            logger.warning("  skipped: %s", item)
     if not auditor.stats_by_provider:
         logger.info("No provider stats to summarize.")
         return

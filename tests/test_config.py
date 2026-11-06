@@ -138,3 +138,40 @@ def test_invalid_boolean_is_ignored_not_crashed(tmp_path, caplog):
     args = parser.parse_args([])
     assert args.validate is False  # falls back to the argparse default
     assert any("Invalid boolean" in m for m in caplog.messages)
+
+
+def test_config_invalid_mode_is_rejected():
+    """YAML values bypass argparse choices; parse_args must reject them."""
+    import pytest
+
+    from auditor import parse_args
+
+    with pytest.raises(SystemExit):
+        parse_args([], config={"mode": "banana"})
+
+
+def test_config_invalid_output_format_is_rejected():
+    import pytest
+
+    from auditor import parse_args
+
+    with pytest.raises(SystemExit):
+        parse_args([], config={"output_format": "xml"})
+
+
+def test_config_invalid_sort_is_rejected():
+    import pytest
+
+    from auditor import parse_args
+
+    with pytest.raises(SystemExit):
+        parse_args([], config={"sort": "bogus"})
+
+
+def test_config_valid_enum_values_are_accepted():
+    from auditor import parse_args
+
+    args = parse_args([], config={"mode": "local", "output_format": "html", "sort": "indexed"})
+    assert args.mode == "local"
+    assert args.output_format == "html"
+    assert args.sort == "indexed"

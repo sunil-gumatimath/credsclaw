@@ -1062,3 +1062,93 @@ async def test_local_tree_skips_already_processed_files(tmp_path):
     # Still one merged finding, now with both locations preserved.
     assert len(resumed.found_keys) == 1
     assert resumed.found_keys[0]["occurrences"] == 2
+
+
+@pytest.mark.asyncio
+async def test_rate_limiter_resets_on_expiry():
+    """RateLimiter should restore SEARCH_QUOTA when reset_time has passed without deadlocking."""
+    import time
+
+    from auditor.rate_limiter import SEARCH_QUOTA
+
+    limiter = RateLimiter()
+    limiter._remaining = 0
+    limiter._reset_time = time.time() - 1.0
+    limiter._last_request_time = time.time() - 10.0
+
+    await asyncio.wait_for(limiter.acquire(), timeout=1.0)
+    assert limiter._remaining == SEARCH_QUOTA - 1
+
+
+@pytest.mark.asyncio
+async def test_get_file_content_percent_encodes_path(tmp_path):
+    """A file path containing # or ? must be percent-encoded in the contents URL."""
+    tracker = ProgressTracker(checkpoint_file=str(tmp_path / "progress.json"))
+    auditor = APIAuditor("t", RateLimiter(), tracker, _build_args(dry_run=False))
+
+    captured = []
+
+    async def fake_retry(url, headers=None):
+        captured.append(url)
+        return None
+
+    auditor.request_with_retry = fake_retry  # type: ignore[method-assign]
+    result = await auditor.get_file_content("acme/app", "dir/a#b?.txt", "sha1")
+
+    assert result is None
+    assert len(captured) == 1
+    assert "a%23b%3F.txt" in captured[0]
+    assert "?" not in captured[0].split("contents/", 1)[1]
+
+
+def _code_hit_env():
+    return {
+        "repository": {"full_name": "acme/app", "updated_at": "2026-01-01T00:00:00Z"},
+        "path": ".env",
+        "html_url": "https://github.com/acme/app/blob/main/.env",
+        "sha": "sha-v1",
+    }
+
+
+def _wire_code_mode(auditor, fake_retry):
+    async def fake_search(query, page=1):
+        return {"items": [_code_hit_env()]} if page == 1 else None
+
+    async def fake_rate_limit_sync():
+        return None
+
+    auditor.search_github_code = fake_search  # type: ignore[method-assign]
+    auditor._fetch_initial_rate_limit = fake_rate_limit_sync  # type: ignore[method-assign]
+    auditor.request_with_retry = fake_retry  # type: ignore[method-assign]
+
+
+@pytest.mark.asyncio
+async def test_code_mode_fetch_failure_is_not_marked_processed(tmp_path):
+    """A file whose contents cannot be fetched must NOT be marked processed."""
+    tracker = ProgressTracker(checkpoint_file=str(tmp_path / "progress.json"))
+    auditor = APIAuditor("t", RateLimiter(), tracker, _build_args(dry_run=False))
+
+    async def fail_fetch(url, headers=None):
+        return None
+
+    _wire_code_mode(auditor, fail_fetch)
+    await auditor.audit_api_keys("OpenAI", "sk-", r"sk-[A-Za-z0-9]{48}")
+
+    assert "OpenAI/acme/app/.env" not in tracker.processed
+    assert auditor.skipped_items == ["OpenAI/acme/app/.env"]
+
+
+@pytest.mark.asyncio
+async def test_code_mode_empty_file_is_marked_processed(tmp_path):
+    """A readable-but-empty file is correctly marked processed (nothing to match)."""
+    tracker = ProgressTracker(checkpoint_file=str(tmp_path / "progress.json"))
+    auditor = APIAuditor("t", RateLimiter(), tracker, _build_args(dry_run=False))
+
+    async def empty_fetch(url, headers=None):
+        return {"content": base64.b64encode(b"").decode()}
+
+    _wire_code_mode(auditor, empty_fetch)
+    await auditor.audit_api_keys("OpenAI", "sk-", r"sk-[A-Za-z0-9]{48}")
+
+    assert "OpenAI/acme/app/.env" in tracker.processed
+    assert auditor.skipped_items == []

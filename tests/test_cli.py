@@ -140,3 +140,18 @@ def test_encryption_key_deprecation_warning():
 
     with pytest.warns(DeprecationWarning, match="--encryption-key is deprecated"):
         parse_args(["--encryption-key", "some-key"])
+
+
+def test_cli_ci_gatekeeper_flags():
+    """CLI should support --fail-on-findings and --fail-on-severity."""
+    args = parse_args(["--fail-on-findings", "--fail-on-severity", "HIGH"])
+    assert args.fail_on_findings is True
+    assert args.fail_on_severity == "HIGH"
+
+
+def test_cli_early_encryption_key_validation():
+    """CLI should fail immediately on parse if --encrypt-output is used without an encryption key."""
+    import pytest
+
+    with pytest.raises(SystemExit):
+        parse_args(["--encrypt-output"])

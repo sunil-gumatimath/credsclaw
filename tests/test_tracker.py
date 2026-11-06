@@ -294,3 +294,16 @@ def test_new_location_after_resume_is_appended(tmp_path):
     assert len(second.found_keys) == 1
     assert second.found_keys[0]["occurrences"] == 2
     assert {loc["repo"] for loc in second.found_keys[0]["locations"]} == {"org/a", "org/b"}
+
+
+def test_tracker_strips_raw_keys_on_resume(tmp_path):
+    """Resuming from a checkpoint containing raw keys must strip them if store_raw_keys is False."""
+    checkpoint = tmp_path / "progress.json"
+    checkpoint.write_text(
+        '{"processed": [], "found_keys": [{"key": "secret123", "key_hash": "hash123", "provider": "OpenAI"}], "timestamp": "2026-09-07T00:00:00Z"}',
+        encoding="utf-8",
+    )
+    tracker = ProgressTracker(str(checkpoint), store_raw_keys=False)
+    assert len(tracker.found_keys) == 1
+    assert "key" not in tracker.found_keys[0]
+    assert tracker.found_keys[0]["key_hash"] == "hash123"
