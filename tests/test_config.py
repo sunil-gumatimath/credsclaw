@@ -28,7 +28,7 @@ def test_load_config_valid_yaml(tmp_path):
 
     config_data = {
         "mode": "local",
-        "providers": ["openai", "github"],
+        "providers": ["openai", "google"],
         "confidence_threshold": 70.0,
         "output_format": "html",
     }
@@ -36,7 +36,7 @@ def test_load_config_valid_yaml(tmp_path):
     cfg_file.write_text(yaml.dump(config_data), encoding="utf-8")
     result = load_config(str(cfg_file))
     assert result["mode"] == "local"
-    assert result["providers"] == ["openai", "github"]
+    assert result["providers"] == ["openai", "google"]
     assert result["confidence_threshold"] == 70.0
     assert result.get("repo") is None
 
@@ -53,11 +53,11 @@ def test_apply_config_sets_defaults():
 
 def test_apply_config_plural_list_conversion():
     """YAML lists should be converted to comma-separated strings."""
-    config = {"providers": ["openai", "github", "aws"], "extensions": ["py", "js"]}
+    config = {"providers": ["openai", "anthropic", "google"], "extensions": ["py", "js"]}
     parser = build_arg_parser()
     apply_config_to_parser(config, parser)
     args = parser.parse_args([], namespace=argparse.Namespace())
-    assert args.providers == "openai,github,aws"
+    assert args.providers == "openai,anthropic,google"
     assert args.extensions == "py,js"
 
 

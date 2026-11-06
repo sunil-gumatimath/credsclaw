@@ -29,8 +29,8 @@ def _make_progress_with_keys(store_raw_keys=False, include_raw=False):
     for i, (provider, sev, conf) in enumerate(
         [
             ("OpenAI", "CRITICAL", 92.5),
-            ("GitHub", "HIGH", 74.0),
-            ("AWS", "MEDIUM", 55.3),
+            ("Anthropic", "HIGH", 74.0),
+            ("Google", "MEDIUM", 55.3),
         ]
     ):
         key = f"sk-test-key-{i}-" + "a" * 30
@@ -220,8 +220,8 @@ def test_export_html_results_creates_file(tmp_path):
     assert "OpenAI" in content
     assert "CRITICAL" in content
     assert "92.5" in content
-    assert "GitHub" in content
-    assert "AWS" in content
+    assert "Anthropic" in content
+    assert "Google" in content
     assert "sev-bar" in content
     assert "Severity Breakdown" in content
     assert "sortTable" in content
@@ -295,7 +295,7 @@ def test_print_summary(caplog):
     auditor.skipped_items = [f"item{i}" for i in range(7)]
     auditor.stats_by_provider = {
         "OpenAI": {"found": 2, "validated_true": 1, "validated_false": 1},
-        "GitHub": {"found": 1, "validated_true": 1, "validated_false": 0},
+        "Anthropic": {"found": 1, "validated_true": 1, "validated_false": 0},
     }
     auditor.stats_by_repo = {"acme/repo1": 2, "acme/repo2": 1}
     auditor.progress = _make_progress_with_keys()

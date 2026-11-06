@@ -111,6 +111,10 @@ class APIAuditor:
         # Items that could not be read during this run. Surfaced by
         # print_summary so a scan never silently drops inputs.
         self.skipped_items: list[str] = []
+        # Set when GitHub answers 401 (invalid/expired token). A scan must fail
+        # loudly on this rather than report a clean result, so main() checks it
+        # and exits 1 — otherwise a broken token silently disables the gate.
+        self.auth_error: str | None = None
         self.since_dt = None
         if args.since_checkpoint and progress.checkpoint_timestamp:
             self.since_dt = parse_iso8601(progress.checkpoint_timestamp)
@@ -256,6 +260,20 @@ class APIAuditor:
                 async with self.session.get(url, headers=request_headers) as response:
                     resp_headers = dict(response.headers)
 
+                    if response.status == 401:
+                        # Invalid/expired token: no amount of retrying fixes it,
+                        # and treating it as "no results" would let a broken
+                        # gate pass clean. Record it so the run exits non-zero.
+                        self.auth_error = (
+                            f"GitHub authentication failed (401) for {url} — "
+                            "check GITHUB_TOKEN"
+                        )
+                        logger.error(
+                            "GitHub returned 401 (invalid or expired token) for %s — aborting",
+                            url,
+                        )
+                        return None
+
                     if response.status in {403, 429}:
                         # Prefer GitHub's Retry-After over blind exponential backoff.
                         retry_after = response.headers.get("Retry-After")
@@ -329,8 +347,10 @@ class APIAuditor:
                 full_name = item.get("full_name")
                 if full_name:
                     repos.append(full_name)
+                    if len(repos) >= max_repos:
+                        break
 
-            if len(items) < 100:
+            if len(items) < 100 or len(repos) >= max_repos:
                 break
             page += 1
             if self.args.max_pages and page > self.args.max_pages:
@@ -478,10 +498,14 @@ class APIAuditor:
 
         is_noise = any(noise in lowered for noise in NOISE_SUBSTRINGS) or _is_redaction_marker(key)
 
-        # Allow pattern overrides the noise hard-reject.
-        if self.compiled_allow and self._matches_allow(f"{key} {context}"):
-            confidence = calculate_confidence_score(key, context, is_noise)
-            return True, confidence
+        if self.compiled_allow:
+            # Allow is an exclusive whitelist: a candidate must match one of the
+            # patterns to be reported, and a match is reported regardless of the
+            # noise hard-reject and the confidence gate.
+            if self._matches_allow(f"{key} {context}"):
+                confidence = calculate_confidence_score(key, context, is_noise)
+                return True, confidence
+            return False, 0.0
 
         if is_noise:
             return False, 0.0
@@ -633,7 +657,9 @@ class APIAuditor:
 
         async def process_file(file_path: Path) -> None:
             try:
-                content = file_path.read_text(encoding="utf-8", errors="ignore")
+                content = await asyncio.to_thread(
+                    file_path.read_text, encoding="utf-8", errors="ignore"
+                )
             except Exception as exc:
                 self._note_skipped(str(file_path), f"could not read file ({exc})")
                 async with self.lock:
@@ -703,6 +729,19 @@ class APIAuditor:
                 await process_func(file_path)
             except Exception as exc:
                 logger.debug("Local file processing failed for %s: %s", file_path, exc)
+
+    async def _wrap_git_commit(self, process_func, commit, sha, targets) -> None:
+        """Bounded-concurrency wrapper for one commit's ``git show`` + matching.
+
+        Mirrors :meth:`_wrap_local_file`: the semaphore keeps concurrent ``git
+        show`` subprocesses from exhausting the process table, and the try/except
+        keeps one failing commit from cancelling the rest of the scan.
+        """
+        async with self.semaphore:
+            try:
+                await process_func(commit, sha, targets)
+            except Exception as exc:
+                logger.debug("Git-history commit failed for %s: %s", sha, exc)
 
     def _discover_local_files(self, dir_path: Path) -> list[Path]:
         """Walk *dir_path* once, applying the size/extension/symlink filters."""
@@ -783,7 +822,7 @@ class APIAuditor:
         self, keys_data: list[tuple[dict[str, Any], str]], provider: str
     ) -> None:
         if provider in NON_VALIDATABLE_PROVIDERS:
-            # Google/AWS/Azure have no lightweight validation endpoint; skip the
+            # Google has no lightweight validation endpoint; skip the
             # session and the request entirely rather than always getting None.
             logger.debug("No live validation available for %s — skipping", provider)
             return
@@ -1174,8 +1213,10 @@ class APIAuditor:
         # Keys are bucketed by provider index so validation stays grouped the
         # way batch_validate_keys expects.
         keys_to_validate: dict[int, list[tuple[dict[str, Any], str]]] = {}
-        processed_any = False
 
+        # Collect the commits some provider still needs, validating SHAs up
+        # front so a bad SHA is reported once rather than per provider.
+        pending: list[tuple[dict[str, str], str, list[tuple[int, str]]]] = []
         for commit in commits:
             sha = commit["sha"]
             if not re.fullmatch(r"[0-9a-fA-F]{7,40}", sha):
@@ -1188,9 +1229,16 @@ class APIAuditor:
                 for idx, (provider_name, _rx) in enumerate(compiled)
                 if not self.progress.is_processed(f"{provider_name}/git-history/{sha}")
             ]
-            if not targets:
-                continue
+            if targets:
+                pending.append((commit, sha, targets))
 
+        if not pending:
+            self.save_progress_locked()
+            return
+
+        async def process_commit(
+            commit: dict[str, str], sha: str, targets: list[tuple[int, str]]
+        ) -> None:
             diff_text = await self._git_show(dir_path, sha)
             if diff_text is None:
                 # Unreadable commit: mark it done for every provider that wanted
@@ -1200,7 +1248,7 @@ class APIAuditor:
                 async with self.lock:
                     for _idx, provider_name in targets:
                         self.progress.mark_processed(f"{provider_name}/git-history/{sha}")
-                continue
+                return
 
             for idx, provider_name in targets:
                 local_candidates = self.extract_candidates(diff_text, compiled[idx][1].pattern)
@@ -1234,7 +1282,21 @@ class APIAuditor:
                         bucket.append((key_data, key))
                     self.progress.mark_processed(f"{provider_name}/git-history/{sha}")
                     self._checkpoint_if_due()
-            processed_any = True
+
+        # Diffs are independent, so fetch and match them concurrently, bounded
+        # by the same semaphore local mode uses. Commit order does not matter:
+        # a key found in several commits is merged by add_key regardless, and
+        # locations/occurrences are order-independent (only the primary commit
+        # label depends on completion order, exactly as in local mode).
+        tasks = [
+            asyncio.create_task(self._wrap_git_commit(process_commit, commit, sha, targets))
+            for commit, sha, targets in pending
+        ]
+        for coro in asyncio.as_completed(tasks):
+            try:
+                await coro
+            except Exception as exc:  # pragma: no cover - defensive (wrapped above)
+                logger.debug("Git-history commit task failed: %s", exc)
 
         if self.args.validate:
             for idx, (provider_name, _rx) in enumerate(compiled):
@@ -1243,12 +1305,11 @@ class APIAuditor:
                     logger.info("Validating %s %s keys...", len(bucket), provider_name)
                     await self.batch_validate_keys(bucket, provider_name)
 
-        if processed_any:
-            logger.info(
-                "Completed Git history: %s commit(s) across %s provider(s)",
-                len(commits),
-                len(compiled),
-            )
+        logger.info(
+            "Completed Git history: %s commit(s) across %s provider(s)",
+            len(commits),
+            len(compiled),
+        )
         self.save_progress_locked()
 
     @staticmethod

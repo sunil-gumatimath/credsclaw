@@ -56,12 +56,13 @@ async def main() -> None:
         generate_pre_commit_config(force=early_args.force)
         return
 
-    # Ensure output directory exists and set up file logging
-    _setup_file_logging()
-
-    # Load YAML config and parse args (config values act as defaults, CLI still wins)
+    # Load YAML config and parse args (config values act as defaults, CLI still wins).
+    # Logging is set up after parsing so --help and invalid args exit without
+    # creating output/audit.log as a side effect.
     config = load_config(early_args.config)
     args = parse_args(config=config)
+
+    _setup_file_logging()
 
     args.allow_patterns = parse_csv_arg(args.allow_patterns)
     args.deny_patterns = parse_csv_arg(args.deny_patterns)
@@ -126,6 +127,9 @@ async def main() -> None:
                     args.recent_repos_days
                 )
                 if not discovered_repos:
+                    if auditor.auth_error:
+                        logger.error(auditor.auth_error)
+                        sys.exit(1)
                     logger.warning(
                         "No recently updated repositories found matching criteria. Exiting."
                     )
@@ -208,6 +212,12 @@ async def main() -> None:
                     if isinstance(result, Exception):
                         logger.error("Provider task failed: %s", result, exc_info=result)
                 auditor.log_content_cache()
+
+            # A GitHub 401 during any scan step means nothing was scanned: fail
+            # loudly rather than let a broken token look like a clean result.
+            if auditor.auth_error:
+                logger.error(auditor.auth_error)
+                sys.exit(1)
 
             if not args.dry_run:
                 encryption_key = args.encryption_key or os.getenv("OUTPUT_ENCRYPTION_KEY", "")

@@ -95,16 +95,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         epilog="""\
 Examples:
   Basic GitHub code scan:
-    python -m auditor --repo owner/repo --providers openai,github
+    python -m auditor --repo owner/repo --providers openai,anthropic
 
   Discover & scan recent repos:
     python -m auditor --recent-repos-days 7 --providers all
 
   Local directory scan:
-    python -m auditor --mode local --dir ./project --providers openai,aws
+    python -m auditor --mode local --dir ./project --providers openai,google
 
   Git history scan:
-    python -m auditor --mode git-history --dir ./repo --providers github,slack
+    python -m auditor --mode git-history --dir ./repo --providers anthropic,google
 
   Use config file:
     python -m auditor --config auditor.yaml
@@ -130,7 +130,7 @@ Examples:
         "--providers",
         type=str,
         default="openai,anthropic",
-        help="Providers (comma-separated): openai,anthropic,google,aws,github,slack,azure",
+        help="Providers (comma-separated): openai,anthropic,google",
     )
     core.add_argument(
         "--repo",

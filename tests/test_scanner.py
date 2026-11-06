@@ -8,13 +8,13 @@ import re
 import subprocess
 import tempfile
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
 from auditor import (
-    AWS_ACCESS_KEY_PATTERN,
-    GITHUB_TOKEN_PATTERN,
+    ANTHROPIC_KEY_PATTERN,
+    GOOGLE_AI_KEY_PATTERN,
     OPENAI_KEY_PATTERN,
     APIAuditor,
     ProgressTracker,
@@ -73,6 +73,33 @@ def test_allow_pattern_overrides_noise(tmp_path):
     key = "sk-" + "a" * 48
     context = f"OPENAI_API_KEY={key} # example placeholder"
     is_probable, _ = auditor.is_probable_secret(key, context)
+    assert is_probable is True
+
+
+def test_allow_pattern_narrows_scope(tmp_path):
+    """With --allow-patterns set, a candidate that matches none of them is dropped.
+
+    Regression: allow was only an exception to the noise/threshold gates, so a
+    clean high-confidence key that did not match any allow pattern was still
+    reported. The README documents allow as narrowing scope: candidate must match.
+    """
+    args = _build_args(allow_patterns=[r"OPENAI_API_KEY"], deny_patterns=[])
+    tracker = ProgressTracker(checkpoint_file=str(tmp_path / "progress.json"), store_raw_keys=False)
+    auditor = APIAuditor("fake-token", RateLimiter(), tracker, args)
+    # A genuine, high-confidence AWS key in an AWS context that matches no allow pattern.
+    key = "AKIA" + "0123456789ABCDEF"
+    context = "AWS_ACCESS_KEY_ID=" + key
+    is_probable, _ = auditor.is_probable_secret(key, context)
+    assert is_probable is False
+
+
+def test_allow_pattern_unset_reports_clean_key(tmp_path):
+    """Without allow patterns the same AWS key is reported (guard against over-narrowing)."""
+    args = _build_args(confidence_threshold=40.0)
+    tracker = ProgressTracker(checkpoint_file=str(tmp_path / "progress.json"), store_raw_keys=False)
+    auditor = APIAuditor("fake-token", RateLimiter(), tracker, args)
+    key = "AKIA" + "0123456789ABCDEF"
+    is_probable, _ = auditor.is_probable_secret(key, "AWS_ACCESS_KEY_ID=" + key)
     assert is_probable is True
 
 
@@ -324,15 +351,63 @@ async def test_retry_after_invalid_falls_back(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_request_with_retry_401_sets_auth_error(tmp_path):
+    """A 401 (invalid/expired token) must record an auth error and not retry.
+
+    Regression: a bad token was retried with backoff and then treated as "no
+    results", so the scan exported nothing and exited 0 — a broken token looked
+    like a clean scan and silently disabled the CI gate.
+    """
+    import aiohttp
+
+    args = _build_args()
+    tracker = ProgressTracker(checkpoint_file=str(tmp_path / "progress.json"))
+    auditor = APIAuditor("bad-token", RateLimiter(), tracker, args)
+
+    class _Resp:
+        status = 401
+        headers = {}
+
+        def raise_for_status(self):
+            req = aiohttp.RequestInfo(
+                "GET", "https://api.github.com/", headers={}, url="https://api.github.com/"
+            )
+            raise aiohttp.ClientResponseError(req, (), 401, "Unauthorized")
+
+    cm = AsyncMock()
+    cm.__aenter__ = AsyncMock(return_value=_Resp())
+    cm.__aexit__ = AsyncMock(return_value=False)
+
+    def fake_get(*_a, **_k):
+        return cm
+
+    auditor.session = type("_S", (), {"get": fake_get})()
+
+    slept: list[float] = []
+
+    async def fake_sleep(delay):
+        slept.append(delay)
+
+    with patch("auditor.scanner.asyncio.sleep", fake_sleep):
+        result = await auditor.request_with_retry("https://api.github.com/search/code?q=x")
+
+    assert result is None
+    assert auditor.auth_error is not None
+    assert "401" in auditor.auth_error
+    # No exponential backoff: a 401 must fail fast, not sleep 1+2+4+8s per query.
+    assert slept == []
+
+
+@pytest.mark.asyncio
 async def test_provider_found_count_tracks_per_session():
     args = _build_args()
     tracker = ProgressTracker(checkpoint_file="temp.json", store_raw_keys=False)
     auditor = APIAuditor("fake", RateLimiter(), tracker, args)
     auditor._incr_stat("OpenAI", "repo1")
     auditor._incr_stat("OpenAI", "repo2")
-    auditor._incr_stat("AWS", "repo3")
+    auditor._incr_stat("Anthropic", "repo3")
     assert auditor._provider_found_count["OpenAI"] == 2
-    assert auditor._provider_found_count["AWS"] == 1
+    assert auditor._provider_found_count["Anthropic"] == 1
 
 
 # ~~~ Redaction markers ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -486,15 +561,15 @@ async def test_code_mode_resume_skips_already_processed_files(tmp_path):
 
 # ~~~ Code-mode content cache ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~──────────────
 def _multi_key_env():
-    """File content holding one key of each of three provider families."""
+    """File content holding one key of each of the three provider families."""
     import string
 
     valid = string.ascii_letters + string.digits
     key = "sk-" + "".join(valid[(i * 17) % len(valid)] for i in range(48))
     return (
         f"OPENAI_API_KEY={key}\n"
-        "AWS_ACCESS_KEY_ID=" + "AKIA" + "0123456789ABCDEF\n"
-        "GITHUB_TOKEN=ghp_" + "a" * 36 + "\n"
+        "ANTHROPIC_API_KEY=sk-ant-api03-" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8s9" + "AA\n"
+        "GOOGLE_AI_KEY=" + "AIza" + "b" * 35 + "\n"
     )
 
 
@@ -528,8 +603,8 @@ def _stub_code_network(auditor, content_by_sha, state):
 
 THREE_PROVIDERS = [
     ("OpenAI", "sk-", OPENAI_KEY_PATTERN),
-    ("AWS", "AKIA", AWS_ACCESS_KEY_PATTERN),
-    ("GitHub", "ghp_", GITHUB_TOKEN_PATTERN),
+    ("Anthropic", "sk-ant-", ANTHROPIC_KEY_PATTERN),
+    ("Google", "AIza", GOOGLE_AI_KEY_PATTERN),
 ]
 
 
@@ -557,7 +632,7 @@ async def test_content_cache_fetches_shared_file_once(tmp_path):
     assert (hits, misses) == (2, 1)
     # All three secrets still found; the cache must not suppress findings.
     assert len(tracker.found_keys) == 3
-    assert {f["provider"] for f in tracker.found_keys} == {"OpenAI", "AWS", "GitHub"}
+    assert {f["provider"] for f in tracker.found_keys} == {"OpenAI", "Anthropic", "Google"}
 
 
 @pytest.mark.asyncio
@@ -697,8 +772,8 @@ def _count_git_spawns(monkeypatch):
 
 GIT_PROVIDERS = [
     ("OpenAI", "", OPENAI_KEY_PATTERN),
-    ("AWS", "", AWS_ACCESS_KEY_PATTERN),
-    ("GitHub", "", GITHUB_TOKEN_PATTERN),
+    ("Anthropic", "", ANTHROPIC_KEY_PATTERN),
+    ("Google", "", GOOGLE_AI_KEY_PATTERN),
 ]
 
 
@@ -709,8 +784,8 @@ def _git_commit_body(seed):
     key = "sk-" + "".join(valid[(i * 17 + seed) % len(valid)] for i in range(48))
     return (
         f"OPENAI_API_KEY={key}\n"
-        "AWS_ACCESS_KEY_ID=" + "AKIA" + "0123456789ABCDEF\n"
-        "GITHUB_TOKEN=ghp_" + "a" * 36 + "\n"
+        "ANTHROPIC_API_KEY=sk-ant-api03-" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8s9" + "AA\n"
+        "GOOGLE_AI_KEY=" + "AIza" + "b" * 35 + "\n"
     )
 
 
@@ -757,8 +832,17 @@ async def test_git_history_all_matches_per_provider_passes(tmp_path):
         await sep_auditor.audit_git_history(name, pattern, str(repo))
 
     def summary(tracker):
+        # Compare the SET of commits a key appears in, not the single "primary"
+        # commit: the combined pass fetches diffs concurrently, so which of the
+        # commits is labelled primary depends on completion order (as in local
+        # mode). locations/occurrences/confidence are deterministic.
         return sorted(
-            (f["provider"], f.get("commit"), f["occurrences"], f["confidence"])
+            (
+                f["provider"],
+                tuple(sorted(str(loc.get("commit", "")) for loc in f.get("locations", []))),
+                f["occurrences"],
+                f["confidence"],
+            )
             for f in tracker.found_keys
         )
 
@@ -851,8 +935,6 @@ def test_line_numbers_match_legacy_arithmetic(tmp_path, label):
 
 def test_newline_index_is_reused_across_patterns(tmp_path):
     """The per-file index must be built once, not once per provider pattern."""
-    from auditor.patterns import AWS_ACCESS_KEY_PATTERN
-
     auditor = APIAuditor(
         "t",
         RateLimiter(),
@@ -860,7 +942,7 @@ def test_newline_index_is_reused_across_patterns(tmp_path):
         _build_args(confidence_threshold=40.0),
     )
     content = (
-        "a\nb\nOPENAI_API_KEY=" + okey(0) + "\nAWS_ACCESS_KEY_ID=" + "AKIA" + "0123456789ABCDEF"
+        "a\nb\nOPENAI_API_KEY=" + okey(0) + "\nANTHROPIC_API_KEY=sk-ant-api03-" + "x" * 95 + "AA"
     )
     # Newline positions are the offsets OF the "\n" characters themselves.
     expected_offsets = [i for i, ch in enumerate(content) if ch == "\n"]
@@ -871,7 +953,7 @@ def test_newline_index_is_reused_across_patterns(tmp_path):
     assert offsets == expected_offsets
 
     # A second pattern over the same content must hit the cache, not rebuild.
-    auditor.extract_candidates(content, AWS_ACCESS_KEY_PATTERN)
+    auditor.extract_candidates(content, ANTHROPIC_KEY_PATTERN)
     assert auditor._newline_cache[0] is content
 
     # Different content invalidates it.
@@ -967,12 +1049,8 @@ async def test_local_tree_matches_per_provider_passes(tmp_path):
     # Assembled from fragments on purpose: a contiguous literal here is a
     # syntactically valid key, and the project's own self-scan flags it (the CI
     # gate is scoped to auditor/ for exactly this reason).
-    (tmp_path / "aws.env").write_text(
-        "AWS_ACCESS_KEY_ID=" + "AKIA" + "0123456789ABCDEF", encoding="utf-8"
-    )
-    (tmp_path / "gh.env").write_text("GITHUB_TOKEN=ghp_" + "a" * 36, encoding="utf-8")
-    (tmp_path / "slack.env").write_text(
-        "SLACK=xoxb-123456789-987654321-" + "b" * 24, encoding="utf-8"
+    (tmp_path / "google.env").write_text(
+        "GOOGLE_AI_KEY=" + "AIza" + "a" * 35, encoding="utf-8"
     )
     (tmp_path / "noise.py").write_text(f"# example placeholder {openai_key}\n", encoding="utf-8")
 

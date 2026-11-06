@@ -1,17 +1,13 @@
-"""Pattern matching tests — all 7 provider regex patterns."""
+"""Pattern matching tests — all 3 provider regex patterns."""
 
 import re
 
 from auditor import (
     ANTHROPIC_KEY_PATTERN,
-    AWS_ACCESS_KEY_PATTERN,
-    AZURE_CONNECTION_STRING_PATTERN,
-    GITHUB_TOKEN_PATTERN,
     GOOGLE_AI_KEY_PATTERN,
     NON_VALIDATABLE_PROVIDERS,
     OPENAI_KEY_PATTERN,
     PROVIDER_CONFIGS,
-    SLACK_TOKEN_PATTERN,
     VALIDATABLE_PROVIDERS,
     VALIDATION_MAP,
 )
@@ -71,92 +67,7 @@ def test_valid_google_key():
     assert len(re.findall(GOOGLE_AI_KEY_PATTERN, "AIza" + "a" * 35)) == 1
 
 
-# ~~~ AWS ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-def test_valid_aws_key():
-    assert len(re.findall(AWS_ACCESS_KEY_PATTERN, "AKIA" + "A" * 16)) == 1
-
-
-def test_invalid_aws_key():
-    for key in ["AKIA", "AKIAshort", "NOTAKIA123456789012"]:
-        assert len(re.findall(AWS_ACCESS_KEY_PATTERN, key)) == 0
-
-
-def test_aws_all_prefixes_match():
-    for prefix in [
-        "AKIA",
-        "ASIA",
-        "ABIA",
-        "ACCA",
-        "APKA",
-        "AIDA",
-        "AROA",
-        "AIPA",
-        "ANPA",
-        "AGPA",
-        "ASCA",
-    ]:
-        assert len(re.findall(AWS_ACCESS_KEY_PATTERN, prefix + "A" * 16)) == 1
-
-
-def test_search_prefixes_cover_matchable_prefixes():
-    aws_query = PROVIDER_CONFIGS["aws"][1]
-    for prefix in [
-        "AKIA",
-        "ASIA",
-        "ABIA",
-        "ACCA",
-        "APKA",
-        "AIDA",
-        "AROA",
-        "AIPA",
-        "ANPA",
-        "AGPA",
-        "ASCA",
-    ]:
-        assert prefix in aws_query
-    assert "xoxp-" in PROVIDER_CONFIGS["slack"][1]
-
-
-# ~~~ GitHub ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-def test_valid_github_token():
-    tokens = [
-        "ghp_" + "a" * 40,
-        "gho_" + "b" * 36,
-        "ghs_" + "c" * 36,
-        "ghr_" + "d" * 36,
-        "github_pat_" + "e" * 22 + "_" + "f" * 59,
-    ]
-    for token in tokens:
-        assert len(re.findall(GITHUB_TOKEN_PATTERN, token)) == 1
-    assert len(re.findall(GITHUB_TOKEN_PATTERN, "ghu_" + "g" * 36)) == 1
-
-
-def test_github_token_boundaries():
-    assert len(re.findall(GITHUB_TOKEN_PATTERN, "ghp_" + "a" * 36)) == 1
-    assert len(re.findall(GITHUB_TOKEN_PATTERN, "ghp_" + "a" * 40)) == 1
-    assert len(re.findall(GITHUB_TOKEN_PATTERN, "ghp_" + "a" * 41)) == 0
-    assert len(re.findall(GITHUB_TOKEN_PATTERN, "ghs_" + "c" * 76)) == 1
-    assert len(re.findall(GITHUB_TOKEN_PATTERN, "ghs_" + "c" * 77)) == 0
-
-
-# ~~~ Slack ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-def test_valid_slack_token():
-    token = "xoxb" + "-1234567890123-1234567890123-abcdefghijklmnopqrstuvwx"
-    assert len(re.findall(SLACK_TOKEN_PATTERN, token)) == 1
-
-
-# ~~~ Azure ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-def test_valid_azure_connection_string():
-    key = (
-        "Endpoint=sb://my-namespace.servicebus.windows.net/;SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessKey="
-        + "A" * 43
-        + "="
-    )
-    assert len(re.findall(AZURE_CONNECTION_STRING_PATTERN, key)) == 1
-    storage = "DefaultEndpointsProtocol=https;AccountName=mystorage;AccountKey=ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefgh0123456789+/=="
-    assert len(re.findall(AZURE_CONNECTION_STRING_PATTERN, storage)) == 1
-
-
-def test_azure_rejects_short_key_material():
-    short = "Endpoint=sb://ns.servicebus.windows.net/;SharedAccessKeyName=Root;SharedAccessKey=A="
-    assert len(re.findall(AZURE_CONNECTION_STRING_PATTERN, short)) == 0
+def test_valid_google_oauth_client_secret():
+    """GOCSPX- + 28 URL-safe base64 chars is a Google OAuth client secret."""
+    assert len(re.findall(GOOGLE_AI_KEY_PATTERN, "GOCSPX-" + "a" * 28)) == 1
+    assert len(re.findall(GOOGLE_AI_KEY_PATTERN, "GOCSPX-short")) == 0

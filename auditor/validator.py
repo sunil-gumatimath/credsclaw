@@ -5,7 +5,6 @@ Supports an optional ``session`` parameter to reuse a single aiohttp.ClientSessi
 across multiple validation calls for efficiency.
 """
 
-import json
 import logging
 import ssl as _ssl
 from collections.abc import Awaitable, Callable
@@ -19,8 +18,6 @@ ALLOWED_VALIDATION_HOSTS = frozenset(
     {
         "api.openai.com",
         "api.anthropic.com",
-        "api.github.com",
-        "slack.com",
     }
 )
 
@@ -161,136 +158,6 @@ async def validate_google_key(
     return None
 
 
-async def validate_github_key(
-    key: str,
-    timeout: int = 10,
-    no_ssl_verify: bool = False,
-    session: aiohttp.ClientSession | None = None,
-) -> bool | None:
-    try:
-        url = "https://api.github.com/user"
-        _assert_allowed_url(url)
-
-        async def _do(s: aiohttp.ClientSession) -> bool | None:
-            async with s.get(
-                url,
-                headers={
-                    "Authorization": f"Bearer {key}",
-                    "Accept": "application/vnd.github+json",
-                },
-            ) as response:
-                if response.content_length is not None and response.content_length > 1_000_000:
-                    return None
-                if response.status == 200:
-                    return True
-                if response.status == 401:
-                    return False
-                if response.status in (403, 429):
-                    remaining = response.headers.get("X-RateLimit-Remaining")
-                    if remaining == "0":
-                        return None
-                    try:
-                        data = await response.json()
-                        msg = str(data.get("message", "")).lower()
-                        if "rate limit" in msg:
-                            return None
-                    except Exception:
-                        pass
-                    return False
-                return None
-
-        if session is not None:
-            return await _do(session)
-        async with create_validator_session(no_ssl_verify, timeout) as s:
-            return await _do(s)
-    except (aiohttp.ClientError, TimeoutError, json.JSONDecodeError) as exc:
-        logger.debug("GitHub validation failed: %s", exc)
-        return None
-    except Exception as exc:  # pragma: no cover
-        logger.debug("GitHub validation unexpected error: %s", exc)
-        return None
-
-
-async def validate_slack_key(
-    key: str,
-    timeout: int = 10,
-    no_ssl_verify: bool = False,
-    session: aiohttp.ClientSession | None = None,
-) -> bool | None:
-    if "hooks.slack.com" in key:
-        # Webhook URLs should not be tested against auth.test (treats them as bearer tokens)
-        return None
-
-    try:
-        url = "https://slack.com/api/auth.test"
-        _assert_allowed_url(url)
-
-        async def _do(s: aiohttp.ClientSession) -> bool | None:
-            async with s.post(
-                url,
-                headers={"Authorization": f"Bearer {key}"},
-            ) as response:
-                if response.content_length is not None and response.content_length > 1_000_000:
-                    return None
-                if response.status in (401, 403):
-                    return False
-                if response.status == 429:
-                    return None
-                try:
-                    data = await response.json()
-                except (json.JSONDecodeError, aiohttp.ContentTypeError):
-                    return None
-                # Only treat explicit ok:true as valid; rate-limit or other ok:false -> unknown
-                if response.status != 200:
-                    return None
-                ok_val = data.get("ok")
-                if ok_val is True:
-                    return True
-                if ok_val is False:
-                    # Need to distinguish invalid vs rate-limited; slack returns error field
-                    err = str(data.get("error", "")).lower()
-                    if "ratelimited" in err or "rate_limited" in err:
-                        return None
-                    return False
-                return None
-
-        if session is not None:
-            return await _do(session)
-        async with create_validator_session(no_ssl_verify, timeout) as s:
-            return await _do(s)
-    except (aiohttp.ClientError, TimeoutError) as exc:
-        logger.debug("Slack validation failed: %s", exc)
-        return None
-    except Exception as exc:  # pragma: no cover
-        logger.debug("Slack validation unexpected error: %s", exc)
-        return None
-
-
-async def validate_aws_key(
-    key: str,
-    timeout: int = 10,
-    no_ssl_verify: bool = False,
-    session: aiohttp.ClientSession | None = None,
-) -> bool | None:
-    # AWS keys require both Access Key ID AND Secret Access Key, and validation
-    # means a real SigV4-signed request (e.g. sts:GetCallerIdentity). The access
-    # key ID alone cannot be validated, so this stays a stub.
-    logger.debug("AWS validation not implemented — skipping")
-    return None
-
-
-async def validate_azure_key(
-    key: str,
-    timeout: int = 10,
-    no_ssl_verify: bool = False,
-    session: aiohttp.ClientSession | None = None,
-) -> bool | None:
-    # Azure connection strings require SDK-based validation.
-    # Preserved as a stub for future implementation.
-    logger.debug("Azure validation not implemented — skipping")
-    return None
-
-
 # ---------------------------------------------------------------------------
 # Validation registry  (provider_display_name -> callable)
 # ---------------------------------------------------------------------------
@@ -298,14 +165,10 @@ async def validate_azure_key(
 # Providers whose validator can never return a verdict. batch_validate_keys
 # skips these up front instead of opening a session and issuing a request that
 # can only ever come back None.
-NON_VALIDATABLE_PROVIDERS = frozenset({"Google", "AWS", "Azure"})
+NON_VALIDATABLE_PROVIDERS = frozenset({"Google"})
 
 VALIDATION_MAP = {
     "OpenAI": validate_openai_key,
     "Anthropic": validate_anthropic_key,
-    "GitHub": validate_github_key,
-    "Slack": validate_slack_key,
     "Google": validate_google_key,
-    "AWS": validate_aws_key,
-    "Azure": validate_azure_key,
 }

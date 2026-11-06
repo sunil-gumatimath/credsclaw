@@ -75,10 +75,10 @@ def test_parse_args_output_file_default():
 
 def test_parse_args_with_config():
     """parse_args should accept config dict and apply defaults."""
-    config = {"mode": "local", "providers": "slack"}
+    config = {"mode": "local", "providers": "google"}
     args = parse_args([], config=config)
     assert args.mode == "local"
-    assert args.providers == "slack"
+    assert args.providers == "google"
 
 
 def test_parse_args_cli_overrides_config():
@@ -126,7 +126,7 @@ def test_parse_csv_arg_single():
 def test_parse_csv_arg_multiple():
     from auditor.cli import parse_csv_arg
 
-    assert parse_csv_arg("openai, anthropic, aws") == ["openai", "anthropic", "aws"]
+    assert parse_csv_arg("openai, anthropic, google") == ["openai", "anthropic", "google"]
 
 
 def test_no_ssl_verify_flag_parsed():

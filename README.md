@@ -1,6 +1,6 @@
 # 🔍 CredsClaw
 
-> **Async Python CLI** that scans GitHub repositories, local directories, and git history for leaked API keys and secrets across **7 providers**. Features intelligent confidence scoring, deduplication, checkpoint/resume, and rich HTML reports.
+> **Async Python CLI** that scans GitHub repositories, local directories, and git history for leaked API keys and secrets across **3 providers**. Features intelligent confidence scoring, deduplication, checkpoint/resume, and rich HTML reports.
 
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)](# )
 [![Tests](https://img.shields.io/badge/tests-passing-brightgreen)](# )
@@ -36,7 +36,7 @@
 | **4 scan modes** | GitHub code search, commit messages, local directory, git history |
 | **Single-pass local scanning** | `local` and `git-history` walk their target once and apply every provider's pattern per file/commit, so cost scales with target size — not files × providers |
 | **Recent-repo discovery** | Auto-discover repos pushed to in last N days and scan them |
-| **7 provider patterns** | OpenAI, Anthropic, Google, AWS, GitHub, Slack, Azure |
+| **3 provider patterns** | OpenAI, Anthropic, Google |
 | **Confidence scoring** | Multi-factor analysis: Shannon entropy, context keywords, noise handling, length, character diversity |
 | **Severity tiers** | CRITICAL (80+), HIGH (60-79), MEDIUM (40-59), LOW (<40) |
 | **Live validation** | Ping provider APIs to confirm whether discovered keys are still active; a reused secret is validated once and the verdict shared across its locations |
@@ -64,7 +64,7 @@ pip install -e .
 grep -q GITHUB_TOKEN .env 2>/dev/null || echo "GITHUB_TOKEN=ghp_..." >> .env
 
 # 3. Run a scan (after install, `credsclaw` / `auditor` work interchangeably with `python -m auditor`)
-python -m auditor --repo owner/repo --providers openai,github,aws
+python -m auditor --repo owner/repo --providers openai,anthropic,google
 
 # 4. Try local directory scan
 python -m auditor --mode local --dir . --providers all
@@ -120,10 +120,10 @@ python -m auditor [options]
 ### Basic Examples
 
 ```bash
-# Scan a specific GitHub repository for OpenAI and AWS keys
-python -m auditor --repo owner/repo --providers openai,aws
+# Scan a specific GitHub repository for OpenAI and Google keys
+python -m auditor --repo owner/repo --providers openai,google
 
-# Scan the current directory for all 7 provider patterns
+# Scan the current directory for all 3 provider patterns
 python -m auditor --mode local --dir . --providers all
 
 # Check your own git history for accidentally committed secrets
@@ -190,7 +190,7 @@ python -m auditor --repo owner/repo --providers all --validate
 Searches GitHub's code index for exposed keys. Requires a `GITHUB_TOKEN` (set in `.env` or pass on prompt).
 
 ```bash
-python -m auditor --repo django/django --providers openai,aws
+python -m auditor --repo django/django --providers openai,google
 ```
 
 Use `--recent-repos-days` to auto-discover public repos pushed to recently:
@@ -203,7 +203,7 @@ python -m auditor --recent-repos-days 7 --providers all --mode code
 
 #### File content cache
 
-Each provider runs its own code search, so a single `.env` holding an AWS key, an OpenAI key, and a GitHub token is returned by three separate searches. Fetching its contents three times costs three round trips against an endpoint limited to **1000 requests/hour** authenticated, so decoded content is memoised in `APIAuditor` keyed on `(repo, path, blob_sha)`.
+Each provider runs its own code search, so a single `.env` holding an OpenAI key, an Anthropic key, and a Google key is returned by three separate searches. Fetching its contents three times costs three round trips against an endpoint limited to **1000 requests/hour** authenticated, so decoded content is memoised in `APIAuditor` keyed on `(repo, path, blob_sha)`.
 
 The blob SHA comes from the search result. Including it means an edited file is re-fetched rather than served stale, while an unchanged file is reused across every provider pass. A file that changes mid-scan therefore costs one extra fetch — the correct trade against silently reporting yesterday's contents.
 
@@ -220,7 +220,7 @@ Not enabled for `local` or `git-history` modes: those read from disk and already
 Scans commit messages for keys accidentally described or included in commit text.
 
 ```bash
-python -m auditor --mode commits --providers github
+python -m auditor --mode commits --providers anthropic,google
 ```
 
 ### `local` — Local Directory Scan
@@ -228,28 +228,28 @@ python -m auditor --mode commits --providers github
 Recursively scans all files in a local directory. Skips symlinks, files larger than 5 MB, an extension blocklist of binaries/archives/media (not content sniffing — a binary blob named `.txt` is still scanned), and hidden directories except `.github/` (which *is* scanned); respects `--extensions` filters. **Does not require a GitHub token.**
 
 ```bash
-python -m auditor --mode local --dir . --providers aws,github --output-format html
+python -m auditor --mode local --dir . --providers openai,google --output-format html
 ```
 
 Implemented by `APIAuditor.audit_local_tree()`. The tree is walked **once** and each file read **once**, then every selected provider's pattern is applied to that content — so cost scales with the number of files rather than files × providers.
 
 Only discovery and reading are shared. Each provider keeps its own findings, stats, checkpoint identifiers (`{provider}/{file}`), and validation pass, so `--resume`, per-provider `--validate`, and `--providers` semantics are unchanged. `audit_local_directory()` is a thin single-provider wrapper over the same method, so the two paths cannot drift.
 
-With `--providers all` (7 providers) on a 47-file tree, this is 7 file reads instead of 329.
+With `--providers all` (3 providers) on a 47-file tree, this is 3 file reads instead of 141.
 
-Candidate extraction also builds the file's newline-offset index once and reuses it across all seven provider patterns, so line/column reporting is paid for once per file rather than per (provider × match).
+Candidate extraction also builds the file's newline-offset index once and reuses it across all three provider patterns, so line/column reporting is paid for once per file rather than per (provider × match).
 
 ### `git-history` — Local Git History Scan
 
 Runs `git log --all` and inspects every commit's diff content for exposed keys. Useful for finding keys that were committed and later removed.
 
 ```bash
-python -m auditor --mode git-history --dir ./my-repo --providers github,slack
+python -m auditor --mode git-history --dir ./my-repo --providers anthropic,google
 ```
 
 Implemented by `APIAuditor.audit_git_history_combined()`, which works the same way as `local` mode: one `git log --all`, then one `git show` per commit, with every provider's pattern applied to each diff.
 
-Cost is `git log` once plus one `git show` per commit — not one `git log` per provider and one `git show` per (commit × provider). Measured on a 6-commit repo with 3 providers: **18 → 6** `git show` calls. On this repository (111 commits, 7 providers): 777 → 111.
+Cost is `git log` once plus one `git show` per commit — not one `git log` per provider and one `git show` per (commit × provider). Measured on a 6-commit repo with 3 providers: **18 → 6** `git show` calls. On this repository (111 commits, 3 providers): 333 → 111.
 
 Commit identifiers stay per provider (`{provider}/git-history/{sha}`), so `--resume` re-reads nothing: a resumed scan issues **zero** `git show` subprocesses. A commit whose diff cannot be read (git missing, timeout) is marked processed for every provider that wanted it, so a resume does not retry a broken commit.
 
@@ -267,19 +267,15 @@ Redaction markers are handled separately from the noise word list: an all-`x` or
 
 ## Supported Providers
 
-Formats verified against vendor documentation, October 2026. `tests/test_provider_formats.py` pins every row below with a positive fixture, a negative fixture, and a cross-provider non-overlap assertion.
+Formats verified against vendor documentation, November 2026. `tests/test_provider_formats.py` pins every row below with a positive fixture, a negative fixture, and a cross-provider non-overlap assertion.
 
 | Provider | Pattern Prefix(es) | Live Validation |
 | --- | --- | --- |
 | **Anthropic** | `sk-ant-apiXX-`, `sk-ant-oatXX-`, `sk-ant-admin-`, `sk-ant-authXX-` (+ generic segments; 40+ char tail required) | ✓ |
 | **OpenAI** | `sk-` (classic 48–51, allows `-`/`_`, excludes `sk-ant-`), `sk-proj-`, `sk-svcacct-`, `sk-admin-`, `sk-svc-`, `sk-session-` (with `T3BlbkFJ` marker, tails up to 120 chars to cover ~155-char project keys) | ✓ |
-| **Google AI** | `AIza` + 35, `AQ.` + 35, `ya29.` + 30 | — |
-| **AWS** | 11 prefixes: `AKIA`, `ASIA`, `ABIA`, `ACCA`, `APKA`, `AIDA`, `AROA`, `AIPA`, `ANPA`, `AGPA`, `ASCA`, each + 16 uppercase alphanumerics | — |
-| **GitHub** | `ghp_` 36–40, `ghs_` 36–76, `gho_`/`ghr_`/`ghu_` fixed 36, `github_pat_` 22–30 + `_` + 59–100 | ✓ |
-| **Slack** | Classic `xox[baprsoecde]-` three-field tokens, app-level `xoxa-<app>-<team>-<app>-<secret>`, `xapp-`/`xwfp-` (24+ chars), `hooks.slack.com` webhooks | ✓* |
-| **Azure** | Connection strings (`Endpoint=sb://` or `DefaultEndpointsProtocol`; key material 32+ base64 chars with optional padding) | — |
+| **Google AI** | `AIza` + 35, `AQ.` + 35, `ya29.` + 30, `GOCSPX-` + 28 (OAuth client secret) | — |
 
-Live validatable providers ping their respective APIs to confirm whether the discovered key is still active. \*Slack webhook URLs (`hooks.slack.com`) are detected but never live-validated. Google AI, AWS, and Azure have no lightweight validation endpoint (an AWS access key ID can't be verified without its secret), so `--validate` skips them instead of issuing a request that can only return "unknown" — see `auditor.validator.NON_VALIDATABLE_PROVIDERS`.
+Live validatable providers ping their respective APIs to confirm whether the discovered key is still active. Google has no lightweight validation endpoint, so `--validate` skips it instead of issuing a request that can only return "unknown" — see `auditor.validator.NON_VALIDATABLE_PROVIDERS`.
 
 A secret found in several places is validated **once**; the verdict is written to every location it appears in.
 
@@ -317,7 +313,7 @@ Each potential secret is scored from **0–100** using a multi-factor model. The
 Create `auditor.yaml` in the project root:
 
 ```yaml
-providers: openai,github,aws
+providers: openai,anthropic,google
 mode: local
 dir: ./project
 output_format: html
@@ -456,7 +452,7 @@ repos:
 auditor/                        # Installable Python package
 ├── __init__.py                 # Package init, logging setup, re-exports
 ├── __main__.py                 # Entry point: argparse → dispatch → export
-├── patterns.py                 # 7 regex patterns, noise list, provider registry
+├── patterns.py                 # 3 regex patterns, noise list, provider registry
 ├── scoring.py                  # Shannon entropy, confidence scoring, severity, masking
 ├── scanner.py                  # APIAuditor — all 4 scan modes (local/git-history use single-pass combined variants)
 ├── validator.py                # Live API validation (shared bearer helper + per-provider verdicts)
@@ -595,7 +591,7 @@ Two deliberate choices worth knowing before you widen either scope:
 - **Single Responsibility** — each module has one concern (scoring, validation, export…)
 - **No Circular Imports** — layered flow centered on `scanner` (`cli/config → scanner → validator/exporter/tracker`), with shared `utils`/`patterns`/`scoring` underneath
 - **Async First** — `asyncio.gather` + `Semaphore` for parallel provider scans
-- **Test Coverage** — 246 tests, ~79% overall. `patterns.py`, `exporter.py`, and `validator.py` are at 100%; `tracker.py` is at 92%, and `scoring.py` is at 91%.
+- **Test Coverage** — 192 tests, ~79% overall. `patterns.py`, `exporter.py`, and `validator.py` are at 100%; `tracker.py` is at 92%, and `scoring.py` is at 91%.
 
 ---
 
@@ -630,6 +626,10 @@ Yes. Your `GITHUB_TOKEN` needs `repo` scope for private repos. Ensure it has the
 
 GitHub allows 10–30 requests per minute for search, depending on your token's level. The tool handles rate limiting with exponential backoff (up to 5 retries, max 300s wait). For large scans, use `--max-pages` to limit scope.
 
+**Q: What happens if my GitHub token is invalid or expired?**
+
+The scan fails. A 401 from GitHub is not retried and the run exits with code 1, because a broken token must never look like a clean scan — otherwise a CI gate would pass without scanning anything. Check `GITHUB_TOKEN` and re-run. (A 403 from the rate limiter is still retried with backoff, as above.)
+
 **Q: How do I make CredsClaw fail a build or commit when secrets are found?**
 
 Use `--fail-on-findings` to exit with code 2 when any finding meets the confidence threshold, or `--fail-on-severity HIGH` to only fail when a finding reaches a given severity tier. Exit code 0 means the scan was clean. Gates are skipped under `--dry-run` (always exit 0 barring errors); unexpected errors exit 1. This powers the generated pre-commit hook and CI gatekeeper checks (e.g., GitHub Actions).
@@ -651,13 +651,13 @@ Two deliberate consequences:
 
 **Q: Which providers were removed?**
 
-Stripe, Twilio, SendGrid, and Supabase were removed in an earlier pass. HuggingFace, Cloudflare, Replicate, Groq, OpenRouter, Together AI, and Mistral AI were removed more recently. If you need any of them back, see the git history for their patterns and validators.
+Stripe, Twilio, SendGrid, and Supabase were removed in an earlier pass. HuggingFace, Cloudflare, Replicate, Groq, OpenRouter, Together AI, and Mistral AI were removed more recently. AWS, GitHub, Slack, and Azure were removed in the latest pass, leaving **OpenAI, Anthropic, and Google**. If you need any of them back, see the git history for their patterns and validators.
 
 Each provider is defined in exactly three places, and adding one back means touching all three: the regex constant plus a `PROVIDER_CONFIGS` entry in `patterns.py`, a validator function plus `VALIDATION_MAP` entry in `validator.py`, and (for SSRF allowlisting) its host in `validator.ALLOWED_VALIDATION_HOSTS`. `tests/test_patterns.py::test_validatable_providers_match_validation_map` fails if the provider registries disagree, so a partial addition is caught immediately.
 
 **Q: Why does scanning `local` mode read each file only once?**
 
-Because `audit_local_tree()` walks the directory once, reads each file once, and then applies every selected provider's pattern to that in-memory content. The older per-provider design re-walked and re-read everything for each provider, so 7 providers meant 7× the I/O for identical findings. The same idea applies to `git-history`, where it means one `git show` per commit instead of one per commit *per provider*.
+Because `audit_local_tree()` walks the directory once, reads each file once, and then applies every selected provider's pattern to that in-memory content. The older per-provider design re-walked and re-read everything for each provider, so N providers meant N× the I/O for identical findings. The same idea applies to `git-history`, where it means one `git show` per commit instead of one per commit *per provider*.
 
 **Q: `--resume` says it worked but nothing was skipped. Why?**
 

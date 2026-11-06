@@ -1,4 +1,4 @@
-"""Regex patterns for detecting API keys and secrets across 7 providers.
+"""Regex patterns for detecting API keys and secrets across 3 providers.
 
 Key formats verified against vendor documentation, October 2026:
 
@@ -6,21 +6,14 @@ Key formats verified against vendor documentation, October 2026:
   ``T3BlbkFJ`` marker mid-string and run ~155 characters, so the tail is
   bounded generously rather than at the old 80.
 * **Anthropic** — ``sk-ant-api03-``/``sk-ant-oat01-`` plus admin/auth forms.
-* **GitHub** — classic ``ghp_``/``gho_``/``ghs_``/``ghr_``/``ghu_`` and
-  fine-grained ``github_pat_<id>_<secret>``.
-* **Slack** — classic ``xoxb``/``xoxp``/``xoxr`` three-field tokens, app-level
-  ``xoxa-<app>-<team>-<app>-<secret>`` tokens, and ``xapp-``/``xwfp-`` app
-  tokens and ``hooks.slack.com`` webhooks.
-* **Google** — ``AIza`` API keys and ``ya29.`` OAuth access tokens.
-* **AWS** — the 11 documented access-key-id prefixes, each + 16 uppercase
-  alphanumerics.
-* **Azure** — storage / Service Bus connection strings.
+* **Google** — ``AIza`` API keys, ``AQ.`` Gemini keys, ``ya29.`` OAuth access
+  tokens, and ``GOCSPX-`` OAuth client secrets.
 """
 
 import re
 
 # ---------------------------------------------------------------------------
-# Provider key patterns (updated June 2026 — audit hardened; Sep 2026 — search-query coverage, noise list, GitHub/Azure bounds)
+# Provider key patterns (updated June 2026 — audit hardened; Sep 2026 — search-query coverage, noise list, GitHub/Azure bounds; Nov 2026 — Google GOCSPX- + Slack xoxe.xapp-; Nov 2026 — reduced to OpenAI/Anthropic/Google)
 # ---------------------------------------------------------------------------
 ANTHROPIC_KEY_PATTERN = (
     r"\bsk-ant-(?:api\d{2}|oat\d{2}|admin|auth\d{2}|[A-Za-z0-9_-]+)-[A-Za-z0-9_-]{40,}\b"
@@ -32,37 +25,9 @@ OPENAI_KEY_PATTERN = (
     r"[A-Za-z0-9_-]{20,120}|sk-(?!ant-)[A-Za-z0-9_-]{48,51})\b"
 )
 GOOGLE_AI_KEY_PATTERN = (
-    r"\b(?:AIza[A-Za-z0-9_-]{35}|AQ\.[A-Za-z0-9_-]{35,}|ya29\.[A-Za-z0-9._\-/]{30,})\b"
-)
-AWS_ACCESS_KEY_PATTERN = (
-    r"\b(?:AKIA|ASIA|ABIA|ACCA|APKA|AIDA|AROA|AIPA|ANPA|AGPA|ASCA)[0-9A-Z]{16}\b"
-)
-GITHUB_TOKEN_PATTERN = (
-    r"\b(?:ghp_[0-9a-zA-Z]{36,40}|gho_[0-9a-zA-Z]{36}|ghs_[0-9a-zA-Z]{36,76}|"
-    r"ghr_[0-9a-zA-Z]{36}|ghu_[0-9a-zA-Z]{36}|"
-    # Fine-grained PAT: documented as github_pat_ + 22 + "_" + 59, but the
-    # trailing secret length is not contractual and has grown over time, so
-    # accept 59+ instead of pinning an exact width.
-    r"github_pat_[0-9a-zA-Z]{22,30}_[0-9a-zA-Z]{59,100})\b"
-)
-SLACK_TOKEN_PATTERN = (
-    # Classic workspace/user tokens: xoxb-/xoxp-/xoxa-/xoxr-/xoxs-/<etc>
-    # in the  field-field-field shape.
-    r"\b(?:xox[baprsoecde]-[0-9]{9,13}-[0-9]{9,13}-[0-9a-zA-Z]{24,}|"
-    # App-level (xoxa-) tokens have an integer app id in the second field:
-    #   xoxa-2-<team>-<app>-<secret>
-    r"xoxa-[0-9]{1,3}-[0-9A-Za-z-]{8,}-[0-9A-Za-z-]{8,}-[0-9a-zA-Z]{24,}|"
-    # Loosely-shaped fallback so a token that skips the numeric fields is
-    # still surfaced for manual review rather than silently dropped.
-    r"xox[abeoprsu]-[0-9A-Za-z-]{20,}|"
-    r"xapp-[0-9a-zA-Z-]{24,}|xwfp-[0-9a-zA-Z-]{24,}|"
-    r"hooks\.slack\.com/services/T[A-Za-z0-9]+/B[A-Za-z0-9]+/[A-Za-z0-9]+)\b"
-)
-AZURE_CONNECTION_STRING_PATTERN = (
-    r"(?i)(?:Endpoint=sb://[^;]+;SharedAccessKeyName=[^;]+;"
-    r"SharedAccessKey=[A-Za-z0-9+/]{32,}={0,2}(?=[^A-Za-z0-9+/=]|$)|"
-    r"DefaultEndpointsProtocol=https?;AccountName=[^;]+;"
-    r"AccountKey=[A-Za-z0-9+/]{32,}={0,2}(?=[^A-Za-z0-9+/=]|$))"
+    r"\b(?:AIza[A-Za-z0-9_-]{35}|AQ\.[A-Za-z0-9_-]{35,}|ya29\.[A-Za-z0-9._\-/]{30,}"
+    # OAuth 2.0 client secret: GOCSPX- + 28 URL-safe base64 characters.
+    r"|GOCSPX-[A-Za-z0-9_-]{28})\b"
 )
 # ---------------------------------------------------------------------------
 # Noise / placeholder detection
@@ -93,7 +58,7 @@ NOISE_SUBSTRINGS = frozenset(
 
 # Redaction markers that are only noise when they *dominate* the value.
 # These are checked separately: a bare "xxx" or "xxxxx" collides with real
-# high-entropy keys by chance (measured: ~1 in 2000 random 20-char AWS-style
+# high-entropy keys by chance (measured: ~1 in 2000 random 20-char high-entropy
 # keys contained "xxx"), whereas an all-x placeholder is unambiguous.
 REDACTION_MARKER_PATTERNS = (
     re.compile(r"^x+$"),  # xxx, xxxxxxx - entirely redacted
@@ -115,23 +80,7 @@ DEFAULT_CONFIDENCE_THRESHOLD = 50.0
 PROVIDER_CONFIGS = {
     "anthropic": ("Anthropic", "sk-ant-", ANTHROPIC_KEY_PATTERN),
     "openai": ("OpenAI", "sk-", OPENAI_KEY_PATTERN),
-    "google": ("Google", "AIza OR ya29", GOOGLE_AI_KEY_PATTERN),
-    "aws": (
-        "AWS",
-        "AKIA OR ASIA OR ABIA OR ACCA OR APKA OR AIDA OR AROA OR AIPA OR ANPA OR AGPA OR ASCA",
-        AWS_ACCESS_KEY_PATTERN,
-    ),
-    "github": (
-        "GitHub",
-        "ghp_ OR github_pat_ OR gho_ OR ghs_ OR ghr_ OR ghu_",
-        GITHUB_TOKEN_PATTERN,
-    ),
-    "slack": (
-        "Slack",
-        "xox- OR xoxb- OR xoxp- OR xoxa- OR xoxr- OR xapp- OR xwfp- OR hooks.slack.com",
-        SLACK_TOKEN_PATTERN,
-    ),
-    "azure": ("Azure", "Endpoint=sb OR DefaultEndpointsProtocol", AZURE_CONNECTION_STRING_PATTERN),
+    "google": ("Google", "AIza OR ya29 OR GOCSPX-", GOOGLE_AI_KEY_PATTERN),
 }
 
 # Provider names that support live validation.
@@ -143,7 +92,5 @@ VALIDATABLE_PROVIDERS = frozenset(
     {
         "OpenAI",
         "Anthropic",
-        "GitHub",
-        "Slack",
     }
 )

@@ -1,8 +1,7 @@
 """Comprehensive unit tests for auditor.validator and batch validation."""
 
 import argparse
-import json
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 
 import aiohttp
 import pytest
@@ -17,12 +16,8 @@ from auditor.validator import (
     _validate_bearer,
     create_validator_session,
     validate_anthropic_key,
-    validate_aws_key,
-    validate_azure_key,
-    validate_github_key,
     validate_google_key,
     validate_openai_key,
-    validate_slack_key,
 )
 
 
@@ -63,8 +58,6 @@ def test_allowed_hosts_pass():
     for url in [
         "https://api.openai.com/v1/models",
         "https://api.anthropic.com/v1/models",
-        "https://api.github.com/user",
-        "https://slack.com/api/auth.test",
     ]:
         _assert_allowed_url(url)
 
@@ -186,149 +179,6 @@ async def test_validate_anthropic_key():
 @pytest.mark.asyncio
 async def test_validate_stubs():
     assert await validate_google_key("test") is None
-    assert await validate_aws_key("test") is None
-    assert await validate_azure_key("test") is None
-
-
-@pytest.mark.asyncio
-async def test_validate_github_key():
-    mock_resp = MagicMock()
-    session = MagicMock()
-    session.get.return_value.__aenter__ = AsyncMock(return_value=mock_resp)
-    session.get.return_value.__aexit__ = AsyncMock(return_value=None)
-
-    # 200 -> True
-    mock_resp.status = 200
-    mock_resp.content_length = 500
-    assert await validate_github_key("ghp_test", session=session) is True
-
-    # 401 -> False
-    mock_resp.status = 401
-    assert await validate_github_key("ghp_test", session=session) is False
-
-    # 403 with rate limit remaining == 0 -> None
-    mock_resp.status = 403
-    mock_resp.headers = {"X-RateLimit-Remaining": "0"}
-    assert await validate_github_key("ghp_test", session=session) is None
-
-    # 403 with rate limit in message body -> None
-    mock_resp.headers = {"X-RateLimit-Remaining": "10"}
-    mock_resp.json = AsyncMock(return_value={"message": "API rate limit exceeded"})
-    assert await validate_github_key("ghp_test", session=session) is None
-
-    # 403 with exception parsing json -> False
-    mock_resp.json = AsyncMock(side_effect=Exception("parse error"))
-    assert await validate_github_key("ghp_test", session=session) is False
-
-    # 403 regular bad credentials -> False
-    mock_resp.json = AsyncMock(return_value={"message": "Bad credentials"})
-    assert await validate_github_key("ghp_test", session=session) is False
-
-    # Oversized response -> None
-    mock_resp.content_length = 2_000_000
-    assert await validate_github_key("ghp_test", session=session) is None
-
-    # Unknown status code -> None
-    mock_resp.content_length = 100
-    mock_resp.status = 500
-    assert await validate_github_key("ghp_test", session=session) is None
-
-
-@pytest.mark.asyncio
-async def test_validate_github_key_without_session():
-    mock_session = MagicMock()
-    mock_resp = MagicMock()
-    mock_resp.status = 200
-    mock_resp.content_length = 100
-    mock_session.get.return_value.__aenter__ = AsyncMock(return_value=mock_resp)
-    mock_session.get.return_value.__aexit__ = AsyncMock(return_value=None)
-
-    with patch("auditor.validator.create_validator_session") as mock_create:
-        mock_create.return_value.__aenter__ = AsyncMock(return_value=mock_session)
-        mock_create.return_value.__aexit__ = AsyncMock(return_value=None)
-        assert await validate_github_key("ghp_test", session=None) is True
-
-
-@pytest.mark.asyncio
-async def test_validate_github_key_network_error():
-    session = MagicMock()
-    session.get.side_effect = aiohttp.ClientError("connection refused")
-    assert await validate_github_key("ghp_test", session=session) is None
-
-
-@pytest.mark.asyncio
-async def test_validate_slack_key():
-    # Webhooks are skipped
-    assert await validate_slack_key("https://hooks.slack.com/services/1/2/3") is None
-
-    mock_resp = MagicMock()
-    session = MagicMock()
-    session.post.return_value.__aenter__ = AsyncMock(return_value=mock_resp)
-    session.post.return_value.__aexit__ = AsyncMock(return_value=None)
-
-    # 200 ok: true -> True
-    mock_resp.status = 200
-    mock_resp.content_length = 100
-    mock_resp.json = AsyncMock(return_value={"ok": True})
-    assert await validate_slack_key("xoxb-test", session=session) is True
-
-    # 200 ok: false (ratelimited) -> None
-    mock_resp.json = AsyncMock(return_value={"ok": False, "error": "ratelimited"})
-    assert await validate_slack_key("xoxb-test", session=session) is None
-
-    # 200 ok: false (other) -> False
-    mock_resp.json = AsyncMock(return_value={"ok": False, "error": "invalid_auth"})
-    assert await validate_slack_key("xoxb-test", session=session) is False
-
-    # 200 ok: None -> None
-    mock_resp.json = AsyncMock(return_value={"something_else": 123})
-    assert await validate_slack_key("xoxb-test", session=session) is None
-
-    # Non-200 with ok response -> None
-    mock_resp.status = 201
-    mock_resp.json = AsyncMock(return_value={"ok": True})
-    assert await validate_slack_key("xoxb-test", session=session) is None
-
-    # 401 / 403 -> False
-    mock_resp.status = 401
-    assert await validate_slack_key("xoxb-test", session=session) is False
-
-    # 429 -> None
-    mock_resp.status = 429
-    assert await validate_slack_key("xoxb-test", session=session) is None
-
-    # Oversized response -> None
-    mock_resp.content_length = 2_000_000
-    assert await validate_slack_key("xoxb-test", session=session) is None
-
-    # JSON decode error -> None
-    mock_resp.content_length = 100
-    mock_resp.status = 200
-    mock_resp.json = AsyncMock(side_effect=json.JSONDecodeError("err", "doc", 0))
-    assert await validate_slack_key("xoxb-test", session=session) is None
-
-
-@pytest.mark.asyncio
-async def test_validate_slack_key_without_session():
-    mock_session = MagicMock()
-    mock_resp = MagicMock()
-    mock_resp.status = 200
-    mock_resp.content_length = 100
-    mock_resp.json = AsyncMock(return_value={"ok": True})
-    mock_session.post.return_value.__aenter__ = AsyncMock(return_value=mock_resp)
-    mock_session.post.return_value.__aexit__ = AsyncMock(return_value=None)
-
-    with patch("auditor.validator.create_validator_session") as mock_create:
-        mock_create.return_value.__aenter__ = AsyncMock(return_value=mock_session)
-        mock_create.return_value.__aexit__ = AsyncMock(return_value=None)
-        assert await validate_slack_key("xoxb-test", session=None) is True
-
-
-@pytest.mark.asyncio
-async def test_validate_slack_key_network_error():
-    session = MagicMock()
-    session.post.side_effect = aiohttp.ClientError("timeout")
-    assert await validate_slack_key("xoxb-test", session=session) is None
 
 
 # ~~~ batch_validate_keys ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -350,11 +200,11 @@ def _patch_session(monkeypatch):
     )
 
 
-def _entry(key_hash, provider="GitHub"):
+def _entry(key_hash, provider="OpenAI"):
     return {
         "provider": provider,
         "key_hash": key_hash,
-        "key_masked": "ghp_…",
+        "key_masked": "sk-…",
         "valid": None,
     }
 
@@ -369,18 +219,18 @@ async def test_verdict_is_fanned_out_to_all_locations(tmp_path, monkeypatch):
         calls.append(key)
         return True
 
-    monkeypatch.setitem(scanner_module.VALIDATION_MAP, "GitHub", fake_validator)
+    monkeypatch.setitem(scanner_module.VALIDATION_MAP, "OpenAI", fake_validator)
     auditor = _auditor(tmp_path)
 
     entries = [_entry("hashA"), _entry("hashA"), _entry("hashB")]
     keys = [(entries[0], "rawA"), (entries[1], "rawA"), (entries[2], "rawB")]
 
-    await auditor.batch_validate_keys(keys, "GitHub")
+    await auditor.batch_validate_keys(keys, "OpenAI")
 
     assert sorted(calls) == ["rawA", "rawB"]
     assert calls.count("rawA") == 1
     assert all(e["valid"] is True for e in entries)
-    assert auditor.stats_by_provider["GitHub"]["validated_true"] == 3
+    assert auditor.stats_by_provider["OpenAI"]["validated_true"] == 3
 
 
 @pytest.mark.asyncio
@@ -390,14 +240,14 @@ async def test_verdict_false_is_also_fanned_out(tmp_path, monkeypatch):
     async def fake_validator(key, timeout=10, no_ssl_verify=False, session=None):
         return False
 
-    monkeypatch.setitem(scanner_module.VALIDATION_MAP, "GitHub", fake_validator)
+    monkeypatch.setitem(scanner_module.VALIDATION_MAP, "OpenAI", fake_validator)
     auditor = _auditor(tmp_path)
 
     entries = [_entry("hashA"), _entry("hashA")]
-    await auditor.batch_validate_keys([(entries[0], "rawA"), (entries[1], "rawA")], "GitHub")
+    await auditor.batch_validate_keys([(entries[0], "rawA"), (entries[1], "rawA")], "OpenAI")
 
     assert all(e["valid"] is False for e in entries)
-    assert auditor.stats_by_provider["GitHub"]["validated_false"] == 2
+    assert auditor.stats_by_provider["OpenAI"]["validated_false"] == 2
 
 
 @pytest.mark.asyncio
@@ -409,12 +259,12 @@ async def test_non_validatable_provider_issues_no_request(tmp_path, monkeypatch)
         calls.append(key)
         return True
 
-    monkeypatch.setitem(scanner_module.VALIDATION_MAP, "AWS", fake_validator)
+    monkeypatch.setitem(scanner_module.VALIDATION_MAP, "Google", fake_validator)
     auditor = _auditor(tmp_path)
 
-    entries = [_entry("hashA", provider="AWS")]
-    await auditor.batch_validate_keys([(entries[0], "AKIAEXAMPLE")], "AWS")
+    entries = [_entry("hashA", provider="Google")]
+    await auditor.batch_validate_keys([(entries[0], "AIzaEXAMPLE")], "Google")
 
     assert calls == []
     assert entries[0]["valid"] is None
-    assert "AWS" not in auditor.stats_by_provider
+    assert "Google" not in auditor.stats_by_provider
