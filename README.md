@@ -42,12 +42,13 @@
 | **Live validation** | Ping provider APIs to confirm whether discovered keys are still active; a reused secret is validated once and the verdict shared across its locations |
 | **File content cache** | Code-search results are memoised per blob SHA, so a file holding several key types is downloaded once instead of once per matching provider (contents API: 1000 req/hr) |
 | **Deduplication** | SHA-256 fingerprinting reports a secret once; every additional location is recorded in `locations` with an `occurrences` count. Merging is O(1) per sighting via a hash index, so large scans stay linear |
-| **Checkpoint / Resume** | Save progress mid-scan and resume later without re-scanning. All four modes record every processed identifier, so a resumed run skips work it already covered |
+| **Checkpoint / Resume** | Save progress mid-scan and resume later without re-scanning. All four modes record every processed identifier, so a resumed run skips work it already covered. Identifiers are versioned (blob SHA / size+mtime), so *edited* files are rescanned instead of skipped forever |
 | **HTML reports** | Interactive, sortable, filterable HTML reports with severity bars |
 | **Encrypted output** | Fernet-symmetric encryption for sensitive results |
 | **Pre-commit integration** | Built in `.pre-commit-config.yaml` generation |
 | **YAML config** | Persistent configuration with CLI override precedence |
-| **Dry-run mode** | Counts the items in scope and stops: no file reads, no matching, no validation, no export |
+| **Fail-loud scans** | A scan that cannot run or finish (missing `--dir`, not a git repo, a search page that fails after retries, a crashed provider task) exits 1 — never 0 — so a partial scan cannot pass a CI gate as "clean" |
+| **Dry-run mode** | Counts the items in scope and stops: no file reads, no matching, no validation, no export, and the checkpoint file is left untouched (neither written nor deleted) |
 | **Allow / deny patterns** | Regex filtering — deny always wins; allow narrows scope and can surface noise-flagged candidates |
 | **Shared validation sessions** | Reuses a single `aiohttp.ClientSession` per batch for efficient live validation |
 
@@ -141,14 +142,14 @@ python -m auditor --repo owner/repo --providers all --validate
 | Flag | Default | Description |
 | --- | --- | --- |
 | `--mode` | `code` | Scan mode: `code`, `commits`, `local`, `git-history` |
-| `--providers` | `openai,anthropic` | Comma-separated provider list (or `all` for every provider) |
+| `--providers` | `openai,anthropic` | Comma-separated provider list (or `all` for every provider); an empty value is an error |
 | `--repo` | (empty) | Specific repository: `owner/repo` |
 | `--dir` | (empty) | Directory for local/git-history mode |
 | `--output-format` | `json` | Output format: `json`, `csv`, `txt`, `html`, `sarif` |
 | `--output-file` | `output/audit_results.{ext}` | Custom output path |
 | `--confidence-threshold` | `50.0` | Minimum score (0-100) to report a finding |
 | `--validate` | off | Ping provider APIs to confirm keys are live |
-| `--dry-run` | off | Discovery only: counts the items in scope and stops. No file reads, no matching, no validation, no export, no checkpoint write (CI gates skipped, always exit 0). Enforced in all four modes |
+| `--dry-run` | off | Discovery only: counts the items in scope and stops. No file reads, no matching, no validation, no export, and no checkpoint write *or deletion* (CI gates skipped, always exit 0). Enforced in all four modes |
 | `--max-concurrency` | `10` | Parallel file processors |
 | `--store-raw-keys` | off | Store raw keys in output (unsafe, use encryption) |
 | `--encrypt-output` | off | Encrypt results with Fernet |
@@ -225,7 +226,7 @@ python -m auditor --mode commits --providers anthropic,google
 
 ### `local` — Local Directory Scan
 
-Recursively scans all files in a local directory. Skips symlinks, files larger than 5 MB, an extension blocklist of binaries/archives/media (not content sniffing — a binary blob named `.txt` is still scanned), and hidden directories except `.github/` (which *is* scanned); respects `--extensions` filters. **Does not require a GitHub token.**
+Recursively scans all files in a local directory. Skips symlinked files *and* symlinked directories (so a link inside the tree can't pull files from outside it), files larger than 5 MB, an extension blocklist of binaries/archives/media (not content sniffing — a binary blob named `.txt` is still scanned), and hidden directories except `.github/` (which *is* scanned); respects `--extensions` filters. **Does not require a GitHub token.**
 
 ```bash
 python -m auditor --mode local --dir . --providers openai,google --output-format html
@@ -247,7 +248,7 @@ Runs `git log --all` and inspects every commit's diff content for exposed keys. 
 python -m auditor --mode git-history --dir ./my-repo --providers anthropic,google
 ```
 
-Implemented by `APIAuditor.audit_git_history_combined()`, which works the same way as `local` mode: one `git log --all`, then one `git show` per commit, with every provider's pattern applied to each diff.
+Works from a linked worktree, a submodule, or a subdirectory of a repo too (there is no `.git`-directory precheck — `git log` itself decides, and a failure exits 1 rather than reporting an empty scan). Implemented by `APIAuditor.audit_git_history_combined()`, which works the same way as `local` mode: one `git log --all`, then one `git show` per commit, with every provider's pattern applied to each diff.
 
 Cost is `git log` once plus one `git show` per commit — not one `git log` per provider and one `git show` per (commit × provider). Measured on a 6-commit repo with 3 providers: **18 → 6** `git show` calls. On this repository (111 commits, 3 providers): 333 → 111.
 
@@ -325,9 +326,9 @@ encrypt_output: false
 recent_repos_days: 7
 ```
 
-Most scan/output keys map to their CLI equivalents. CLI flags always take precedence over config file values. Exception: `--fail-on-findings` and `--fail-on-severity` are CLI-only (unknown YAML keys are ignored with a warning).
+Most scan/output keys map to their CLI equivalents. CLI flags always take precedence over config file values. Exception: `--fail-on-findings` and `--fail-on-severity` are CLI-only. The config file itself **fails closed**: an unreadable or malformed YAML file, a non-mapping top level, and unknown keys (usually typos like `provider:`) are hard errors (exit 2) instead of being silently ignored in favour of defaults. `encryption_key` is deliberately not accepted in YAML — pass the key via `OUTPUT_ENCRYPTION_KEY` (the deprecated `--encryption-key` CLI flag still works).
 
-Boolean keys (`validate`, `dry_run`, `resume`, `since_checkpoint`, `no_ssl_verify`, `store_raw_keys`, `encrypt_output`) are coerced to real booleans, so `validate: no` disables validation instead of being read as the truthy string `"no"`. Accepted forms: `true`/`false`, `yes`/`no`, `on`/`off`, `1`/`0`, any case. A value that can't be interpreted is logged as an error and the CLI default is kept.
+Boolean keys (`validate`, `dry_run`, `resume`, `since_checkpoint`, `no_ssl_verify`, `store_raw_keys`, `encrypt_output`) are coerced to real booleans, so `validate: no` disables validation instead of being read as the truthy string `"no"`. Accepted forms: `true`/`false`, `yes`/`no`, `on`/`off`, `1`/`0`, any case. A value that can't be interpreted is logged as an error and the CLI default is kept. Boolean flags also accept negative forms (`--no-validate`, `--no-dry-run`, `--no-resume`, `--no-since-checkpoint`, `--no-store-raw-keys`, `--no-encrypt-output`) so the CLI can override a config `true`; the exception is `--no-ssl-verify`, which keeps plain enable semantics because its name is already the negative form.
 
 ### Environment Variables
 
@@ -344,7 +345,7 @@ Both can be loaded from a `.env` file in the project root.
 
 ### Logging
 
-Every scan appends to `output/audit.log` (created automatically alongside `output/`; nothing to configure) in addition to the format-specific results file below.
+Every scan appends to `output/audit.log` (created automatically alongside `output/`; nothing to configure) in addition to the format-specific results file below. Every run writes that results file — including a clean run, which produces a valid empty report (`total_keys: 0`) — so automation never reads a missing or stale file from a previous run.
 
 ### JSON (`output/audit_results.json`)
 
@@ -523,6 +524,9 @@ flowchart TD
 | **Checkpoint writes serialised** | Multiple scan tasks can reach the interval threshold together; without a guard the slower write can land last carrying less state, silently dropping findings the checkpoint claims to have covered. `os.replace` keeps the file valid, so this was lost progress, not corruption |
 | **`--dry-run` re-asserted per mode** | Rewriting a scan path can silently drop the guard that made `--dry-run` a no-op. Each combined entry point now checks it directly, and a test asserts zero file reads rather than trusting the flag's name |
 | **Per-provider checkpoints everywhere** | All four modes record a processed identifier on the success path, not just on early-return paths. Without this, `--resume` re-fetched every code-search result while the checkpoint claimed to cover them |
+| **Versioned processed identifiers** | Code-mode identifiers carry the blob SHA and local ones carry size+mtime, so a file edited since the checkpoint is rescanned on resume instead of being skipped forever. Checkpoints written by older versions simply rescan once |
+| **Fail-loud scans** | `APIAuditor.fatal_error` (missing target, unreadable git history, failed search page) and any crashed provider task make `main()` exit 1 — the same contract as the 401 `auth_error` path — so a partial scan never looks clean to a CI gate |
+| **Config fails closed** | Unreadable/malformed YAML and unknown keys exit 2 (`parser.error`) rather than silently defaulting; boolean flags accept `--no-…` negatives so CLI can override a config `true` |
 | **`_run_item_loop` extracted** | Removes ~30 lines of duplicated loop/validation/save/log code from each scan method |
 | **Rate-limit sync on non-discovery scans** | `_fetch_initial_rate_limit()` called in `audit_api_keys()` and `audit_commit_messages()` ensures the token bucket starts at the correct level |
 | **`no_ssl_verify` forwarded** | SSL setting from CLI is passed to validators for corporate proxy environments |
@@ -577,21 +581,21 @@ Two deliberate choices worth knowing before you widen either scope:
 - **The gate omits `--dry-run`.** Under `--dry-run` the scan short-circuits before matching, so the step would walk the file list and exit 0 no matter what it found — a gate that cannot fail.
 - **The gate scans `auditor/`, not the repo root.** `tests/` contains synthetic keys built from fragments that are syntactically indistinguishable from live ones. A whole-tree gate fails on its own fixtures, which trains everyone to ignore a red build. The informational step still reports the full-tree count, and `--fail-on-findings` on it would be the way to opt in once those fixtures are fragmented.
 
-### Codebase Stats (approximate, as of Oct 2026)
+### Codebase Stats (approximate, as of Dec 2026)
 
 | Language | Files | Code | Comment |
 | --- | --- | --- | --- |
-| Python | 24 | ~4,348 | ~235 |
-| TOML | 1 | 77 | 0 |
-| Markdown | 1 | 0 | ~655 |
-| **Total** | **26** | **~4,425** | **~890** |
+| Python | 24 | ~5,607 | ~407 |
+| TOML | 1 | ~81 | 0 |
+| Markdown | 1 | 0 | ~680 |
+| **Total** | **26** | **~5,688** | **~1,087** |
 
 ### Project Layout Principles
 
 - **Single Responsibility** — each module has one concern (scoring, validation, export…)
 - **No Circular Imports** — layered flow centered on `scanner` (`cli/config → scanner → validator/exporter/tracker`), with shared `utils`/`patterns`/`scoring` underneath
 - **Async First** — `asyncio.gather` + `Semaphore` for parallel provider scans
-- **Test Coverage** — 192 tests, ~79% overall. `patterns.py`, `exporter.py`, and `validator.py` are at 100%; `tracker.py` is at 92%, and `scoring.py` is at 91%.
+- **Test Coverage** — 230 tests, ~83% overall. `patterns.py`, `exporter.py`, and `validator.py` are at 100%; `tracker.py` is at 94%, `scoring.py` at 91%, and `scanner.py` at 79%.
 
 ---
 
@@ -628,7 +632,7 @@ GitHub allows 10–30 requests per minute for search, depending on your token's 
 
 **Q: What happens if my GitHub token is invalid or expired?**
 
-The scan fails. A 401 from GitHub is not retried and the run exits with code 1, because a broken token must never look like a clean scan — otherwise a CI gate would pass without scanning anything. Check `GITHUB_TOKEN` and re-run. (A 403 from the rate limiter is still retried with backoff, as above.)
+The scan fails. A 401 from GitHub is not retried and the run exits with code 1, because a broken token must never look like a clean scan — otherwise a CI gate would pass without scanning anything. Check `GITHUB_TOKEN` and re-run. (A 403 from the rate limiter is still retried with backoff, as above.) The same fail-loud rule covers every other way a scan can fall short: a missing `--dir`, a non-git directory, a search page that fails after retries, or a crashed provider task all exit 1 instead of reporting the partial result as clean.
 
 **Q: How do I make CredsClaw fail a build or commit when secrets are found?**
 
@@ -661,7 +665,7 @@ Because `audit_local_tree()` walks the directory once, reads each file once, and
 
 **Q: `--resume` says it worked but nothing was skipped. Why?**
 
-`--resume` only skips work whose identifier is in the checkpoint, so every scan mode must record one per processed item. Code-search mode previously recorded identifiers only on its early-return paths (unreadable file, already-processed) and not after a successful scan, so a resumed code scan re-fetched every file. If you hit this, delete the checkpoint (`--checkpoint-file`) and re-run; the fix ships in all four modes now.
+`--resume` only skips work whose identifier is in the checkpoint, so every scan mode must record one per processed item. Code-search mode previously recorded identifiers only on its early-return paths (unreadable file, already-processed) and not after a successful scan, so a resumed code scan re-fetched every file. If you hit this, delete the checkpoint (`--checkpoint-file`) and re-run; the fix ships in all four modes now. Identifiers are also versioned — code mode includes the blob SHA, local mode includes file size+mtime — so a file *edited* since the checkpoint is rescanned rather than skipped, while an untouched one is still skipped. Checkpoints written by older versions carry unversioned identifiers and simply rescan once.
 
 **Q: The summary says items were skipped. What does my report miss?**
 
