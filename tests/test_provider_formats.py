@@ -23,11 +23,21 @@ FORMAT_CASES = [
     ("openai", True, "sk-proj-" + "a" * 26 + "T3BlbkFJ" + "b" * 74),
     ("openai", True, "sk-proj-" + "a" * 100 + "T3BlbkFJ" + "b" * 60),
     ("openai", True, "sk-svcacct-" + "a" * 40 + "T3BlbkFJ" + "b" * 40),
+    # Legacy service keys (still matched by TruffleHog): sk-service-<name>-...
+    ("openai", True, "sk-service-acme-" + "a" * 20 + "T3BlbkFJ" + "b" * 20),
     ("openai", True, "sk-" + "A" * 48),
+    # Legacy marker form: sk- + 20 alphanum + T3BlbkFJ + 20 alphanum (51 total)
+    ("openai", True, "sk-" + "a" * 20 + "T3BlbkFJ" + "b" * 20),
     ("openai", False, "sk-proj-tooshort"),
-    # --- Google: AIza + 35, ya29. OAuth, GOCSPX- client secret -------------
+    # Anthropic OAuth refresh tokens (Claude Code): sk-ant-ort01- + long tail
+    ("anthropic", True, "sk-ant-ort01-" + "aB3" * 32),
+    # --- Google: AIza + 35, AQ. auth keys (40+ chars), ya29. OAuth ---------
     ("google", True, "AIza" + "a" * 35),
+    ("google", True, "AQ." + "a" * 35),
+    ("google", True, "AQ." + "aB" * 22 + "c"),
     ("google", True, "ya29." + "a" * 60),
+    # Real ya29 bodies are standard-base64-ish and may contain '+' and '='.
+    ("google", True, "ya29." + "a" * 15 + "+" + "b" * 15 + "="),
     ("google", True, "GOCSPX-" + "a" * 28),
     ("google", False, "AIza" + "a" * 20),
     ("google", False, "GOCSPX-short"),
@@ -52,6 +62,14 @@ def test_no_cross_provider_overlap(provider, should_match, sample):
     """A key must not also satisfy another provider's pattern."""
     others = [n for n, rx in COMPILED.items() if n != provider and rx.search(sample)]
     assert not others, f"{provider} sample also matched: {others}"
+
+
+def test_google_search_term_covers_every_pattern_branch():
+    """GitHub modes can only find what the search term returns: every regex
+    branch needs a corresponding search prefix (AQ. was missing)."""
+    term = PROVIDER_CONFIGS["google"][1]
+    for prefix in ("AIza", "AQ.", "ya29", "GOCSPX-"):
+        assert prefix in term
 
 
 def test_anthropic_key_not_reported_as_openai():

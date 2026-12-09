@@ -127,7 +127,7 @@ python -m auditor --repo owner/repo --providers openai,google
 python -m auditor --mode local --dir . --providers all
 
 # Check your own git history for accidentally committed secrets
-python -m auditor --mode git-history --dir . --providers github --confidence-threshold 60
+python -m auditor --mode git-history --dir . --providers anthropic,google --confidence-threshold 60
 
 # Generate an interactive HTML report
 python -m auditor --mode local --dir ./project --providers all --output-format html
@@ -267,12 +267,12 @@ Redaction markers are handled separately from the noise word list: an all-`x` or
 
 ## Supported Providers
 
-Formats verified against vendor documentation, November 2026. `tests/test_provider_formats.py` pins every row below with a positive fixture, a negative fixture, and a cross-provider non-overlap assertion.
+Formats verified against vendor documentation and current scanner consensus (gitleaks 8.30 / TruffleHog), December 2026. `tests/test_provider_formats.py` pins every row below with a positive fixture, a negative fixture, and a cross-provider non-overlap assertion.
 
 | Provider | Pattern Prefix(es) | Live Validation |
 | --- | --- | --- |
-| **Anthropic** | `sk-ant-apiXX-`, `sk-ant-oatXX-`, `sk-ant-admin-`, `sk-ant-authXX-` (+ generic segments; 40+ char tail required) | ✓ |
-| **OpenAI** | `sk-` (classic 48–51, allows `-`/`_`, excludes `sk-ant-`), `sk-proj-`, `sk-svcacct-`, `sk-admin-`, `sk-svc-`, `sk-session-` (with `T3BlbkFJ` marker, tails up to 120 chars to cover ~155-char project keys) | ✓ |
+| **Anthropic** | `sk-ant-apiXX-`, `sk-ant-oatXX-` (OAuth access), `sk-ant-ortXX-` (OAuth refresh, e.g. Claude Code), `sk-ant-admin-`, `sk-ant-authXX-` (+ generic segments; 40+ char tail required) | ✓ |
+| **OpenAI** | `sk-` (classic 48–51, allows `-`/`_`, excludes `sk-ant-`), `sk-proj-`, `sk-svcacct-`, `sk-admin-`, `sk-svc-`, `sk-session-`, `sk-service-` (with `T3BlbkFJ` marker, tails up to 120 chars to cover ~155-char project keys) | ✓ |
 | **Google AI** | `AIza` + 35, `AQ.` + 35, `ya29.` + 30, `GOCSPX-` + 28 (OAuth client secret) | — |
 
 Live validatable providers ping their respective APIs to confirm whether the discovered key is still active. Google has no lightweight validation endpoint, so `--validate` skips it instead of issuing a request that can only return "unknown" — see `auditor.validator.NON_VALIDATABLE_PROVIDERS`.
@@ -440,7 +440,7 @@ repos:
         pass_filenames: false
 ```
 
-> **Note:** this repo's own checked-in `.pre-commit-config.yaml` is different — ruff + ruff-format + mypy + a credsclaw `--dry-run` (estimate-only, never blocks), scoped to nothing in particular. In-repo, `--generate-pre-commit-hook` raises `FileExistsError` unless `--force`, and `--force` would overwrite the ruff/mypy hooks.
+> **Note:** this repo's own checked-in `.pre-commit-config.yaml` is different — ruff + ruff-format + mypy + a credsclaw gate (`--fail-on-findings`) scoped to the shipped `auditor/` package, the same scope as CI. In-repo, `--generate-pre-commit-hook` raises `FileExistsError` unless `--force`, and `--force` would overwrite the ruff/mypy hooks.
 
 > **Note:** the generated hook scans the whole working tree, so on a repository whose tests contain synthetic key literals it will block every commit. Scope `--dir` to your shipped source (as this repo's CI does — see [Continuous Integration](#continuous-integration)) or raise `--confidence-threshold`.
 
@@ -544,7 +544,7 @@ pip install -e .[dev]
 
 ```bash
 ruff check .
-ruff format --check .  # local / pre-commit only, not gated in CI
+ruff format --check .  # gated in CI (see ci.yml)
 mypy auditor/
 pre-commit install
 ```

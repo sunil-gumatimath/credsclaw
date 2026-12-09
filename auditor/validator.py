@@ -11,6 +11,8 @@ from collections.abc import Awaitable, Callable
 
 import aiohttp
 
+from auditor.patterns import DEFAULT_VALIDATION_TIMEOUT
+
 logger = logging.getLogger(__name__)
 
 # Allowlist of hosts we ever contact for validation (V-MED-02 / SSRF guard).
@@ -104,7 +106,7 @@ async def _validate_bearer(
 
 
 def create_validator_session(
-    no_ssl_verify: bool = False, timeout: int = 10
+    no_ssl_verify: bool = False, timeout: int = DEFAULT_VALIDATION_TIMEOUT
 ) -> aiohttp.ClientSession:
     """Create a ClientSession with optional SSL verification bypass."""
     if no_ssl_verify:
@@ -121,7 +123,7 @@ def create_validator_session(
 
 async def validate_openai_key(
     key: str,
-    timeout: int = 10,
+    timeout: int = DEFAULT_VALIDATION_TIMEOUT,
     no_ssl_verify: bool = False,
     session: aiohttp.ClientSession | None = None,
 ) -> bool | None:
@@ -132,7 +134,7 @@ async def validate_openai_key(
 
 async def validate_anthropic_key(
     key: str,
-    timeout: int = 10,
+    timeout: int = DEFAULT_VALIDATION_TIMEOUT,
     no_ssl_verify: bool = False,
     session: aiohttp.ClientSession | None = None,
 ) -> bool | None:
@@ -148,7 +150,7 @@ async def validate_anthropic_key(
 
 async def validate_google_key(
     key: str,
-    timeout: int = 10,
+    timeout: int = DEFAULT_VALIDATION_TIMEOUT,
     no_ssl_verify: bool = False,
     session: aiohttp.ClientSession | None = None,
 ) -> bool | None:

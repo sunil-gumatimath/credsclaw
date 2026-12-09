@@ -17,6 +17,68 @@ async def test_main_exits_nonzero_on_exception():
         mock_exit.assert_called_once_with(1)
 
 
+@pytest.mark.asyncio
+async def test_main_exits_1_on_missing_local_dir(tmp_path, monkeypatch):
+    """A scan that never ran (bad --dir) must fail, not exit 0 like a clean scan."""
+    monkeypatch.chdir(tmp_path)
+    with (
+        patch(
+            "sys.argv",
+            [
+                "auditor",
+                "--mode",
+                "local",
+                "--dir",
+                str(tmp_path / "missing"),
+                "--providers",
+                "all",
+            ],
+        ),
+        pytest.raises(SystemExit) as excinfo,
+    ):
+        await main()
+    assert excinfo.value.code == 1
+
+
+@pytest.mark.asyncio
+async def test_dry_run_preserves_checkpoint(tmp_path, monkeypatch):
+    """--dry-run is read-only: it must not delete an existing checkpoint."""
+    monkeypatch.chdir(tmp_path)
+    checkpoint = tmp_path / "output" / "progress.json"
+    checkpoint.parent.mkdir()
+    checkpoint.write_text("{}", encoding="utf-8")
+    with patch(
+        "sys.argv",
+        [
+            "auditor",
+            "--mode",
+            "local",
+            "--dir",
+            str(tmp_path),
+            "--providers",
+            "openai",
+            "--dry-run",
+        ],
+    ):
+        await main()
+    assert checkpoint.read_text(encoding="utf-8") == "{}"
+
+
+@pytest.mark.asyncio
+async def test_main_exits_2_on_bad_config(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    bad = tmp_path / "bad.yaml"
+    bad.write_text(": : invalid : :", encoding="utf-8")
+    with (
+        patch(
+            "sys.argv", ["auditor", "--config", str(bad), "--mode", "local", "--dir", str(tmp_path)]
+        ),
+        pytest.raises(SystemExit) as excinfo,
+    ):
+        await main()
+    assert excinfo.value.code == 2
+
+
 def test_console_entry_point_is_synchronous():
     """``[project.scripts]`` must target a sync callable.
 

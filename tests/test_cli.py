@@ -149,6 +149,23 @@ def test_cli_ci_gatekeeper_flags():
     assert args.fail_on_severity == "HIGH"
 
 
+def test_parser_defaults_match_pattern_constants():
+    """Parser defaults must come from the DEFAULT_* constants, not duplicate
+    literals that drift when a constant changes."""
+    from auditor.patterns import (
+        DEFAULT_CHECKPOINT_INTERVAL,
+        DEFAULT_CONFIDENCE_THRESHOLD,
+        DEFAULT_MAX_CONCURRENCY,
+        DEFAULT_VALIDATION_TIMEOUT,
+    )
+
+    args = parse_args([])
+    assert args.max_concurrency == DEFAULT_MAX_CONCURRENCY
+    assert args.checkpoint_interval == DEFAULT_CHECKPOINT_INTERVAL
+    assert args.timeout == DEFAULT_VALIDATION_TIMEOUT
+    assert args.confidence_threshold == DEFAULT_CONFIDENCE_THRESHOLD
+
+
 def test_cli_early_encryption_key_validation():
     """CLI should fail immediately on parse if --encrypt-output is used without an encryption key."""
     import pytest

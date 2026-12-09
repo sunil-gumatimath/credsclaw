@@ -8,8 +8,12 @@ import json
 import logging
 import os
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from auditor.tracker import ProgressTracker
+
+if TYPE_CHECKING:
+    from auditor.scanner import APIAuditor
 from auditor.utils import safe_utc_now
 
 logger = logging.getLogger(__name__)
@@ -56,6 +60,32 @@ def _secure_write(path: Path, data: bytes) -> None:
         os.chmod(path, 0o600)
 
 
+def _write_output(
+    output_file: str,
+    raw_bytes: bytes,
+    *,
+    encrypt_output: bool,
+    encryption_key: str,
+    exported_msg: str,
+    encrypted_msg: str,
+    warn_raw: bool = False,
+) -> None:
+    """Encrypt (if asked) and write one report file; shared by all exporters."""
+    output_path = Path(output_file)
+    if encrypt_output:
+        if not encryption_key:
+            raise ValueError("Encryption enabled but no encryption key provided")
+        _secure_write(output_path, maybe_encrypt_bytes(raw_bytes, encryption_key))
+        logger.info(encrypted_msg, output_path)
+    else:
+        _secure_write(output_path, raw_bytes)
+        logger.info(exported_msg, output_path)
+        if warn_raw:
+            logger.warning(
+                "Raw secrets are stored in %s — protect this file (chmod 600)", output_path
+            )
+
+
 CSV_FIELDS = [
     "provider",
     "severity",
@@ -77,11 +107,11 @@ def export_results(
     encrypt_output: bool = False,
     encryption_key: str = "",
 ) -> None:
-    """Export findings in JSON, CSV, or TXT format."""
-    if not progress.found_keys:
-        logger.info("No keys found to export")
-        return
+    """Export findings in JSON, CSV, or TXT format.
 
+    An empty result still writes a valid empty report: returning early would
+    leave a previous run's file in place for automation to misread.
+    """
     payload = {
         "total_keys": len(progress.found_keys),
         "scan_date": safe_utc_now(),
@@ -96,7 +126,11 @@ def export_results(
         # Use explicit field ordering for stable schema
         # Collect union but order by CSV_FIELDS first
         all_keys = {k for row in progress.found_keys for k in row}
-        fieldnames = [f for f in CSV_FIELDS if f in all_keys] + sorted(all_keys - set(CSV_FIELDS))
+        fieldnames = (
+            [f for f in CSV_FIELDS if f in all_keys] + sorted(all_keys - set(CSV_FIELDS))
+            if all_keys
+            else list(CSV_FIELDS)
+        )
         writer = csv.DictWriter(csv_buffer, fieldnames=fieldnames, quoting=csv.QUOTE_MINIMAL)
         writer.writeheader()
         # Sanitize CSV injection: strip leading whitespace then check formula chars
@@ -134,21 +168,15 @@ def export_results(
     else:
         raise ValueError(f"Unsupported output format: {output_format}")
 
-    output_path = Path(output_file)
-
-    if encrypt_output:
-        if not encryption_key:
-            raise ValueError("Encryption enabled but no encryption key provided")
-        encrypted = maybe_encrypt_bytes(raw_bytes, encryption_key)
-        _secure_write(output_path, encrypted)
-        logger.info("Encrypted results exported to %s", output_path)
-    else:
-        _secure_write(output_path, raw_bytes)
-        logger.info("Results exported to %s", output_path)
-        if any("key" in k for k in progress.found_keys):
-            logger.warning(
-                "Raw secrets are stored in %s — protect this file (chmod 600)", output_path
-            )
+    _write_output(
+        output_file,
+        raw_bytes,
+        encrypt_output=encrypt_output,
+        encryption_key=encryption_key,
+        exported_msg="Results exported to %s",
+        encrypted_msg="Encrypted results exported to %s",
+        warn_raw=any("key" in k for k in progress.found_keys),
+    )
 
 
 def export_html_results(
@@ -158,10 +186,6 @@ def export_html_results(
     encryption_key: str = "",
 ) -> None:
     """Export findings as a standalone interactive HTML report."""
-    if not progress.found_keys:
-        logger.info("No keys found to export as HTML")
-        return
-
     # Properly escape JSON for embedding in <script> block
     keys_json = json.dumps(progress.found_keys, indent=2, ensure_ascii=False)
     # Escape HTML-sensitive chars to prevent script injection
@@ -357,17 +381,15 @@ function sortTable(col) {{
 </html>"""
 
     raw_bytes = html.encode("utf-8")
-    output_path = Path(output_file)
-
-    if encrypt_output:
-        if not encryption_key:
-            raise ValueError("Encryption enabled but no encryption key provided")
-        encrypted = maybe_encrypt_bytes(raw_bytes, encryption_key)
-        _secure_write(output_path, encrypted)
-        logger.info("Encrypted HTML report exported to %s", output_path)
-    else:
-        _secure_write(output_path, raw_bytes)
-        logger.info("HTML report exported to %s", output_path)
+    _write_output(
+        output_file,
+        raw_bytes,
+        encrypt_output=encrypt_output,
+        encryption_key=encryption_key,
+        exported_msg="HTML report exported to %s",
+        encrypted_msg="Encrypted HTML report exported to %s",
+        warn_raw=any("key" in k for k in progress.found_keys),
+    )
 
 
 def _severity_to_sarif_level(severity: str) -> str:
@@ -387,10 +409,6 @@ def export_sarif_results(
     encryption_key: str = "",
 ) -> None:
     """Export findings in SARIF 2.1.0 format."""
-    if not progress.found_keys:
-        logger.info("No keys found to export as SARIF")
-        return
-
     sarif = {
         "version": "2.1.0",
         "$schema": "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/master/Schemata/sarif-schema-2.1.0.json",
@@ -456,20 +474,17 @@ def export_sarif_results(
     }
 
     raw_bytes = json.dumps(sarif, indent=2).encode("utf-8")
-    output_path = Path(output_file)
-
-    if encrypt_output:
-        if not encryption_key:
-            raise ValueError("Encryption enabled but no encryption key provided")
-        encrypted = maybe_encrypt_bytes(raw_bytes, encryption_key)
-        _secure_write(output_path, encrypted)
-        logger.info("Encrypted SARIF results exported to %s", output_path)
-    else:
-        _secure_write(output_path, raw_bytes)
-        logger.info("SARIF results exported to %s", output_path)
+    _write_output(
+        output_file,
+        raw_bytes,
+        encrypt_output=encrypt_output,
+        encryption_key=encryption_key,
+        exported_msg="SARIF results exported to %s",
+        encrypted_msg="Encrypted SARIF results exported to %s",
+    )
 
 
-def print_summary(auditor) -> None:
+def print_summary(auditor: "APIAuditor") -> None:
     """Print a summary of findings by provider, severity, and repo."""
     skipped = getattr(auditor, "skipped_items", [])
     if skipped:

@@ -307,3 +307,53 @@ def test_tracker_strips_raw_keys_on_resume(tmp_path):
     assert len(tracker.found_keys) == 1
     assert "key" not in tracker.found_keys[0]
     assert tracker.found_keys[0]["key_hash"] == "hash123"
+
+
+def test_legacy_checkpoint_fingerprints_raw_key_before_stripping(tmp_path):
+    """Old checkpoints stored the raw key with no hash; resume must fingerprint
+    it *before* stripping, or the finding loses its identity (and TXT export
+    crashes on the missing key_hash)."""
+    from auditor.scoring import fingerprint_key
+
+    checkpoint = tmp_path / "progress.json"
+    raw = "sk-" + "Ab3dEf7Gh9Jk2Mn5Qr8St4Vw6Xy1Za3Bc5De7Fg9Hj2K"
+    checkpoint.write_text(
+        json.dumps(
+            {
+                "found_keys": [
+                    {
+                        "provider": "OpenAI",
+                        "key": raw,
+                        "key_masked": "sk-A...2K",
+                        "severity": "LOW",
+                        "confidence": 10,
+                    }
+                ],
+                "timestamp": "2026-01-01T00:00:00+00:00",
+            }
+        ),
+        encoding="utf-8",
+    )
+    tracker = ProgressTracker(str(checkpoint), store_raw_keys=False)
+    item = tracker.found_keys[0]
+    assert "key" not in item
+    assert item["key_hash"] == fingerprint_key(raw)
+    assert tracker.is_duplicate_hash(fingerprint_key(raw))
+    # Fields the exporters index directly must exist after backfill.
+    assert item["key_masked"] == "sk-A...2K"
+    assert item["timestamp"]
+
+
+def test_merge_keeps_highest_severity_sighting(tmp_path):
+    """A repeat sighting with a higher score must raise the merged severity,
+    or --fail-on-severity depends on which file happened to be scanned first."""
+    tracker = ProgressTracker(str(tmp_path / "progress.json"))
+    base = {**_finding("h1", "org/a", "a.py"), "confidence": 30, "severity": "LOW"}
+    tracker.add_key(dict(base))
+    tracker.add_key(
+        {**base, "repo": "org/b", "path": "b.py", "confidence": 95, "severity": "CRITICAL"}
+    )
+    assert len(tracker.found_keys) == 1
+    assert tracker.found_keys[0]["severity"] == "CRITICAL"
+    assert tracker.found_keys[0]["confidence"] == 95
+    assert tracker.found_keys[0]["occurrences"] == 2

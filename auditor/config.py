@@ -1,5 +1,6 @@
 """YAML config-file loading and merging with argparse."""
 
+import argparse
 import logging
 from pathlib import Path
 
@@ -30,7 +31,6 @@ CONFIG_ARG_MAP: dict[str, str] = {
     "deny_patterns": "deny_patterns",
     "store_raw_keys": "store_raw_keys",
     "encrypt_output": "encrypt_output",
-    "encryption_key": "encryption_key",
     "timeout": "timeout",
     "recent_repos_days": "recent_repos_days",
     "sort": "sort",
@@ -84,33 +84,39 @@ def coerce_bool(value: object) -> bool | None:
 
 
 def load_config(filepath: str) -> dict:
-    """Load configuration from a YAML file. Returns {} on failure."""
+    """Load configuration from a YAML file; {} when the file is absent/empty.
+
+    A present-but-invalid file raises ValueError instead of silently falling
+    back to defaults: defaults could mean scanning all of GitHub when the
+    user configured a single local directory.
+    """
     path = Path(filepath)
     if not path.exists():
         return {}
     try:
         with open(path, encoding="utf-8") as f:
             config = yaml.safe_load(f)
-        if not isinstance(config, dict):
-            logger.warning("Config file has no valid top-level mapping: %s", filepath)
-            return {}
-        logger.info("Loaded config from %s", filepath)
-        return config
-    except Exception as exc:
-        logger.error("Failed to load config %s: %s", filepath, exc)
+    except (yaml.YAMLError, OSError, UnicodeDecodeError) as exc:
+        raise ValueError(f"Failed to load config {filepath}: {exc}") from exc
+    if config is None:
         return {}
+    if not isinstance(config, dict):
+        raise ValueError(f"Config file has no valid top-level mapping: {filepath}")
+    logger.info("Loaded config from %s", filepath)
+    return config
 
 
-def apply_config_to_parser(config: dict, parser) -> None:
+def apply_config_to_parser(config: dict, parser: argparse.ArgumentParser) -> None:
     """Merge YAML config values into argparse as defaults.
 
     CLI flags take precedence because argparse applies the user's
     explicit values *after* the defaults set here.
     """
-    # Warn on unknown keys
-    for k in config:
-        if k not in CONFIG_ARG_MAP:
-            logger.warning("Unknown config key '%s' ignored", k)
+    # Unknown keys are almost always typos (e.g. ``provider:``); fail loudly
+    # rather than silently scanning with defaults.
+    unknown = [k for k in config if k not in CONFIG_ARG_MAP]
+    if unknown:
+        raise ValueError(f"Unknown config key(s): {sorted(unknown, key=str)}")
 
     for config_key, arg_dest in CONFIG_ARG_MAP.items():
         if config_key not in config:

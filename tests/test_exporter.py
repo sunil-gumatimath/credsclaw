@@ -117,13 +117,16 @@ def test_secure_write_path_outside_cwd(tmp_path, monkeypatch, caplog):
 # ~~~ export_results tests ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 
-def test_export_results_empty(tmp_path, caplog):
+def test_export_results_empty(tmp_path):
+    """A clean scan must still write a valid (empty) report, or automation
+    reads a missing/stale file from a previous run."""
     tracker = ProgressTracker(checkpoint_file="")
-    out_file = str(tmp_path / "out.json")
-    with caplog.at_level(logging.INFO):
-        export_results(tracker, "json", out_file)
-    assert not os.path.exists(out_file)
-    assert "No keys found to export" in caplog.text
+    out_file = tmp_path / "out.json"
+    export_results(tracker, "json", str(out_file))
+    assert out_file.exists()
+    data = json.loads(out_file.read_text(encoding="utf-8"))
+    assert data["total_keys"] == 0
+    assert data["keys"] == []
 
 
 def test_export_results_json(tmp_path):
@@ -204,9 +207,20 @@ def test_export_results_encryption(tmp_path):
 
 def test_export_html_results_no_keys(tmp_path):
     tracker = ProgressTracker(checkpoint_file="")
+    out_file = tmp_path / "report.html"
+    export_html_results(tracker, str(out_file))
+    assert out_file.exists()
+    assert "0 finding(s)" in out_file.read_text(encoding="utf-8")
+
+
+def test_export_html_warns_on_raw_keys(tmp_path, caplog):
+    """HTML embeds raw keys (when stored) just like JSON does, so it must
+    carry the same warning `export_results` issues."""
+    tracker = _make_progress_with_keys(include_raw=True)
     out_file = str(tmp_path / "report.html")
-    export_html_results(tracker, out_file)
-    assert not os.path.exists(out_file)
+    with caplog.at_level(logging.WARNING):
+        export_html_results(tracker, out_file)
+    assert "Raw secrets are stored" in caplog.text
 
 
 def test_export_html_results_creates_file(tmp_path):
@@ -246,13 +260,13 @@ def test_export_html_encryption(tmp_path):
 # ~~~ export_sarif_results tests ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 
-def test_export_sarif_results_empty(tmp_path, caplog):
+def test_export_sarif_results_empty(tmp_path):
     tracker = ProgressTracker(checkpoint_file="")
-    out_file = str(tmp_path / "report.sarif")
-    with caplog.at_level(logging.INFO):
-        export_sarif_results(tracker, out_file)
-    assert not os.path.exists(out_file)
-    assert "No keys found to export as SARIF" in caplog.text
+    out_file = tmp_path / "report.sarif"
+    export_sarif_results(tracker, str(out_file))
+    assert out_file.exists()
+    sarif = json.loads(out_file.read_text(encoding="utf-8"))
+    assert sarif["runs"][0]["results"] == []
 
 
 def test_export_sarif_results_populated(tmp_path):

@@ -3,14 +3,16 @@
 import asyncio
 import base64
 import logging
+import os
 import re
 import ssl
 from bisect import bisect_right
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from pathlib import Path
+from types import TracebackType
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, quote_plus
 
 import aiohttp
 
@@ -22,7 +24,11 @@ except ImportError:
 from datetime import UTC
 
 from auditor.cli import parse_csv_arg
-from auditor.patterns import NOISE_SUBSTRINGS, REDACTION_MARKER_PATTERNS
+from auditor.patterns import (
+    DEFAULT_VALIDATION_TIMEOUT,
+    NOISE_SUBSTRINGS,
+    REDACTION_MARKER_PATTERNS,
+)
 from auditor.rate_limiter import SEARCH_QUOTA, RateLimiter
 from auditor.scoring import (
     calculate_confidence_score,
@@ -42,6 +48,7 @@ logger = logging.getLogger(__name__)
 
 # Audit hardening constants
 MAX_FILE_SIZE_BYTES = 5 * 1024 * 1024  # Skip files larger than 5 MB (avoid OOM)
+MAX_GIT_DIFF_BYTES = MAX_FILE_SIZE_BYTES  # Same cap for one commit's diff
 CONTEXT_WINDOW = 80  # Characters of context around a match (was 40; S-MED-02)
 VALIDATION_CONCURRENCY = 5  # Max parallel validation requests (V-MED-04)
 # Memoised GitHub file contents. The contents API allows 1000 req/hr
@@ -71,7 +78,7 @@ class APIAuditor:
         rate_limiter: RateLimiter,
         progress: ProgressTracker,
         args: Any,
-    ):
+    ) -> None:
         self.token = token
         self.rate_limiter = rate_limiter
         self.progress = progress
@@ -115,6 +122,10 @@ class APIAuditor:
         # loudly on this rather than report a clean result, so main() checks it
         # and exits 1 — otherwise a broken token silently disables the gate.
         self.auth_error: str | None = None
+        # Set when the scan itself could not run or finish (missing target,
+        # failed search page, unreadable git history). Same contract as
+        # auth_error: main() exits 1 so a partial scan never looks clean.
+        self.fatal_error: str | None = None
         self.since_dt = None
         if args.since_checkpoint and progress.checkpoint_timestamp:
             self.since_dt = parse_iso8601(progress.checkpoint_timestamp)
@@ -128,7 +139,7 @@ class APIAuditor:
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
-    async def __aenter__(self):
+    async def __aenter__(self) -> "APIAuditor":
         connector_kwargs: dict[str, Any] = {}
         if getattr(self.args, "no_ssl_verify", False):
             ssl_ctx = ssl.create_default_context()
@@ -142,7 +153,12 @@ class APIAuditor:
         )
         return self
 
-    async def __aexit__(self, exc_type, exc_val, exc_tb):
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
         if self.session:
             await self.session.close()
 
@@ -161,6 +177,30 @@ class APIAuditor:
         provider_stats["found"] += 1
         self.stats_by_repo[repo] = self.stats_by_repo.get(repo, 0) + 1
         self._provider_found_count[provider] = self._provider_found_count.get(provider, 0) + 1
+
+    def _make_finding(
+        self,
+        provider: str,
+        key: str,
+        confidence: float,
+        severity: str,
+        **fields: Any,
+    ) -> dict[str, Any]:
+        """Build one finding dict; every scan mode shares this shape so
+        fields cannot drift between modes."""
+        data: dict[str, Any] = {
+            "provider": provider,
+            "key_hash": fingerprint_key(key),
+            "key_masked": mask_key(key),
+            **fields,
+            "timestamp": safe_utc_now(),
+            "confidence": round(confidence, 2),
+            "severity": severity,
+            "valid": None,
+        }
+        if self.args.store_raw_keys:
+            data["key"] = key
+        return data
 
     def save_progress_locked(self) -> None:
         """Save the checkpoint while holding ``self.lock``.
@@ -265,8 +305,7 @@ class APIAuditor:
                         # and treating it as "no results" would let a broken
                         # gate pass clean. Record it so the run exits non-zero.
                         self.auth_error = (
-                            f"GitHub authentication failed (401) for {url} — "
-                            "check GITHUB_TOKEN"
+                            f"GitHub authentication failed (401) for {url} — check GITHUB_TOKEN"
                         )
                         logger.error(
                             "GitHub returned 401 (invalid or expired token) for %s — aborting",
@@ -334,9 +373,11 @@ class APIAuditor:
         max_repos = 100  # Default safe upper bound
         while len(repos) < max_repos:
             await self.rate_limiter.acquire()
-            url = f"https://api.github.com/search/repositories?q={q}&sort=updated&order=desc&per_page=100&page={page}"
+            url = f"https://api.github.com/search/repositories?q={quote_plus(q)}&sort=updated&order=desc&per_page=100&page={page}"
             data = await self.request_with_retry(url)
             if not data or "items" not in data:
+                if not self.auth_error:
+                    self.fatal_error = f"Repository search failed (page {page}): {q}"
                 break
 
             items = data["items"]
@@ -360,8 +401,6 @@ class APIAuditor:
         return repos[:max_repos]
 
     async def search_github_code(self, query: str, page: int = 1) -> dict[str, Any] | None:
-        from urllib.parse import quote_plus
-
         await self.rate_limiter.acquire()
 
         encoded_q = quote_plus(query)
@@ -372,13 +411,12 @@ class APIAuditor:
         return await self.request_with_retry(url)
 
     async def search_github_commits(self, query: str, page: int = 1) -> dict[str, Any] | None:
-        from urllib.parse import quote_plus
-
         await self.rate_limiter.acquire()
 
         encoded_q = quote_plus(query)
-        sort_param = f"&sort={self.args.sort}&order=desc" if self.args.sort else ""
-        url = f"https://api.github.com/search/commits?q={encoded_q}&per_page=100&page={page}{sort_param}"
+        # No sort param: commit search only accepts author-date/committer-date;
+        # our --sort value ("indexed") is code-search-only and gets a 422.
+        url = f"https://api.github.com/search/commits?q={encoded_q}&per_page=100&page={page}"
         return await self.request_with_retry(
             url, headers={"Accept": "application/vnd.github.cloak-preview+json"}
         )
@@ -612,6 +650,7 @@ class APIAuditor:
         dir_path = Path(directory)
         if not dir_path.is_dir():
             logger.error("Directory not found: %s", directory)
+            self.fatal_error = f"Directory not found: {directory}"
             return
 
         logger.info(
@@ -634,21 +673,11 @@ class APIAuditor:
             )
             return
 
-        # Pair each provider with its compiled pattern up front. An uncompilable
-        # pattern drops the provider entirely, so the two lists stay aligned by
-        # index for the rest of the function.
-        compiled: list[tuple[str, re.Pattern[str]]] = []
-        for provider_name, _search_prefix, pattern in providers:
-            try:
-                pattern_obj = _PATTERN_CACHE.get(pattern)
-                if pattern_obj is None:
-                    pattern_obj = re.compile(pattern)
-                    _PATTERN_CACHE[pattern] = pattern_obj
-            except re.error as exc:
-                logger.warning("Invalid regex pattern skipped: %s (%s)", pattern, exc)
-                continue
-            compiled.append((provider_name, pattern_obj))
+        # Pair each provider with its compiled pattern up front, shared with
+        # git-history via _compile_providers.
+        compiled = self._compile_providers(providers)
         if not compiled:
+            self.fatal_error = "No valid provider patterns to scan with"
             return
 
         # Keys are bucketed by provider index so validation stays grouped the
@@ -656,6 +685,7 @@ class APIAuditor:
         keys_to_validate: dict[int, list[tuple[dict[str, Any], str]]] = {}
 
         async def process_file(file_path: Path) -> None:
+            version = self._local_file_version(file_path)
             try:
                 content = await asyncio.to_thread(
                     file_path.read_text, encoding="utf-8", errors="ignore"
@@ -664,11 +694,11 @@ class APIAuditor:
                 self._note_skipped(str(file_path), f"could not read file ({exc})")
                 async with self.lock:
                     for provider_name, _pattern_obj in compiled:
-                        self.progress.mark_processed(f"{provider_name}/{file_path}")
+                        self.progress.mark_processed(f"{provider_name}/{file_path}@{version}")
                 return
 
             for idx, (provider_name, pattern_obj) in enumerate(compiled):
-                identifier = f"{provider_name}/{file_path}"
+                identifier = f"{provider_name}/{file_path}@{version}"
                 async with self.lock:
                     if self.progress.is_processed(identifier):
                         continue
@@ -678,23 +708,17 @@ class APIAuditor:
                 async with self.lock:
                     bucket = keys_to_validate.setdefault(idx, [])
                     for key, _context, confidence, severity, line_no, col_no in local_candidates:
-                        key_hash = fingerprint_key(key)
-                        key_data: dict[str, Any] = {
-                            "provider": provider_name,
-                            "key_hash": key_hash,
-                            "key_masked": mask_key(key),
-                            "repo": "local",
-                            "path": str(file_path.relative_to(dir_path)),
-                            "url": f"file://{file_path}",
-                            "line": line_no,
-                            "column": col_no,
-                            "timestamp": safe_utc_now(),
-                            "confidence": round(confidence, 2),
-                            "severity": severity,
-                            "valid": None,
-                        }
-                        if self.args.store_raw_keys:
-                            key_data["key"] = key
+                        key_data = self._make_finding(
+                            provider_name,
+                            key,
+                            confidence,
+                            severity,
+                            repo="local",
+                            path=str(file_path.relative_to(dir_path)),
+                            url=f"file://{file_path}",
+                            line=line_no,
+                            column=col_no,
+                        )
                         self.progress.add_key(key_data)
                         self._incr_stat(provider_name, "local")
                         bucket.append((key_data, key))
@@ -722,7 +746,9 @@ class APIAuditor:
 
         self.save_progress_locked()
 
-    async def _wrap_local_file(self, file_path: Path, process_func) -> None:
+    async def _wrap_local_file(
+        self, file_path: Path, process_func: Callable[[Path], Awaitable[None]]
+    ) -> None:
         """Bounded-concurrency wrapper mirroring ``_run_item_loop``'s guard."""
         async with self.semaphore:
             try:
@@ -730,7 +756,13 @@ class APIAuditor:
             except Exception as exc:
                 logger.debug("Local file processing failed for %s: %s", file_path, exc)
 
-    async def _wrap_git_commit(self, process_func, commit, sha, targets) -> None:
+    async def _wrap_git_commit(
+        self,
+        process_func: Callable[..., Awaitable[None]],
+        commit: dict[str, str],
+        sha: str,
+        targets: list[tuple[int, str]],
+    ) -> None:
         """Bounded-concurrency wrapper for one commit's ``git show`` + matching.
 
         Mirrors :meth:`_wrap_local_file`: the semaphore keeps concurrent ``git
@@ -742,6 +774,27 @@ class APIAuditor:
                 await process_func(commit, sha, targets)
             except Exception as exc:
                 logger.debug("Git-history commit failed for %s: %s", sha, exc)
+
+    @staticmethod
+    def _is_symlink_or_junction(path: Path) -> bool:
+        if path.is_symlink():
+            return True
+        # Windows junctions report is_symlink() == False; they are reparse
+        # points (FILE_ATTRIBUTE_REPARSE_POINT) and must be pruned like links.
+        try:
+            return bool(getattr(path.lstat(), "st_file_attributes", 0) & 0x400)
+        except OSError:
+            return False
+
+    @staticmethod
+    def _local_file_version(file_path: Path) -> str:
+        """Size+mtime version stamp for resume identifiers, so an edited file
+        is rescanned instead of skipped forever."""
+        try:
+            st = file_path.stat()
+            return f"{st.st_size}:{st.st_mtime_ns}"
+        except OSError:
+            return "nostat"
 
     def _discover_local_files(self, dir_path: Path) -> list[Path]:
         """Walk *dir_path* once, applying the size/extension/symlink filters."""
@@ -791,31 +844,36 @@ class APIAuditor:
             }
 
         all_files: list[Path] = []
-        for file_path in dir_path.rglob("*"):
-            if not file_path.is_file():
-                continue
-            # Skip symlinks to avoid loops / out-of-scope reads.
-            if file_path.is_symlink():
-                continue
-            # Skip hidden directories (e.g., .git, .venv), but NOT .github or hidden files like .env
-            parts = file_path.relative_to(dir_path).parts
-            if any(part.startswith(".") and part != ".github" for part in parts[:-1]):
-                continue
-            if file_path.suffix.lower() in skip_extensions:
-                continue
-            file_ext = file_path.suffix.lower() or f".{file_path.name.lstrip('.')}"
-            if allowed_extensions and file_ext not in allowed_extensions:
-                continue
-            # Skip very large files to avoid OOM.
-            try:
-                if file_path.stat().st_size > MAX_FILE_SIZE_BYTES:
-                    logger.debug(
-                        "Skipping large file %s (%s bytes)", file_path, file_path.stat().st_size
-                    )
+        # os.walk with in-place pruning instead of rglob: rglob follows
+        # symlinked directories on Python 3.11/3.12 (reading outside the
+        # target tree) and enumerates hidden dirs like .git just to drop
+        # every file in them afterwards.
+        for root, dirs, files in os.walk(dir_path):
+            dirs[:] = [
+                d
+                for d in dirs
+                if not self._is_symlink_or_junction(Path(root, d))
+                # Skip hidden directories (e.g., .git, .venv), but NOT .github.
+                and not (d.startswith(".") and d != ".github")
+            ]
+            for name in files:
+                file_path = Path(root, name)
+                if not file_path.is_file() or file_path.is_symlink():
                     continue
-            except OSError:
-                continue
-            all_files.append(file_path)
+                if file_path.suffix.lower() in skip_extensions:
+                    continue
+                file_ext = file_path.suffix.lower() or f".{file_path.name.lstrip('.')}"
+                if allowed_extensions and file_ext not in allowed_extensions:
+                    continue
+                # Skip very large files to avoid OOM.
+                try:
+                    size = file_path.stat().st_size
+                except OSError:
+                    continue
+                if size > MAX_FILE_SIZE_BYTES:
+                    logger.debug("Skipping large file %s (%s bytes)", file_path, size)
+                    continue
+                all_files.append(file_path)
         return all_files
 
     async def batch_validate_keys(
@@ -830,7 +888,7 @@ class APIAuditor:
         if not validator:
             return
         no_ssl_verify = getattr(self.args, "no_ssl_verify", False)
-        timeout = getattr(self.args, "timeout", 10)
+        timeout = getattr(self.args, "timeout", DEFAULT_VALIDATION_TIMEOUT)
         # Bound validation concurrency to avoid provider rate-limits / FD exhaustion (V-MED-04).
         val_semaphore = asyncio.Semaphore(VALIDATION_CONCURRENCY)
 
@@ -972,6 +1030,8 @@ class APIAuditor:
         while True:
             results = await self.search_github_code(query, page)
             if not results or "items" not in results:
+                if not self.auth_error:
+                    self.fatal_error = f"Code search failed (page {page}): {query}"
                 break
             items = results["items"]
             if not items:
@@ -997,7 +1057,11 @@ class APIAuditor:
             # Blob SHA keys the content cache, so an edited file is re-fetched
             # rather than served stale from an earlier provider's pass.
             blob_sha = item.get("sha") or ""
-            identifier = f"{provider}/{repo}/{path}"
+            # Version the identifier with the blob SHA: the same path with new
+            # content must be rescanned on resume, not skipped forever.
+            identifier = (
+                f"{provider}/{repo}/{path}@{blob_sha}" if blob_sha else f"{provider}/{repo}/{path}"
+            )
 
             if not self._is_recent_enough(repo_updated_at=item["repository"].get("updated_at", "")):
                 return
@@ -1023,23 +1087,17 @@ class APIAuditor:
 
             async with self.lock:
                 for key, _context, confidence, severity, line_no, col_no in local_candidates:
-                    key_hash = fingerprint_key(key)
-                    key_data: dict[str, Any] = {
-                        "provider": provider,
-                        "key_hash": key_hash,
-                        "key_masked": mask_key(key),
-                        "repo": repo,
-                        "path": path,
-                        "url": item.get("html_url") or f"https://github.com/{repo}/blob/{path}",
-                        "line": line_no,
-                        "column": col_no,
-                        "timestamp": safe_utc_now(),
-                        "confidence": round(confidence, 2),
-                        "severity": severity,
-                        "valid": None,
-                    }
-                    if self.args.store_raw_keys:
-                        key_data["key"] = key
+                    key_data = self._make_finding(
+                        provider,
+                        key,
+                        confidence,
+                        severity,
+                        repo=repo,
+                        path=path,
+                        url=item.get("html_url") or f"https://github.com/{repo}/blob/{path}",
+                        line=line_no,
+                        column=col_no,
+                    )
                     # add_key merges repeat sightings of the same secret into
                     # one finding with a growing locations list, so no
                     # pre-filter here: a second sighting still counts as a hit.
@@ -1073,6 +1131,8 @@ class APIAuditor:
         while True:
             results = await self.search_github_commits(query, page)
             if not results or "items" not in results:
+                if not self.auth_error:
+                    self.fatal_error = f"Commit search failed (page {page}): {query}"
                 break
             items = results["items"]
             if not items:
@@ -1115,25 +1175,19 @@ class APIAuditor:
 
             async with self.lock:
                 for key, _context, confidence, severity, line_no, col_no in local_candidates:
-                    key_hash = fingerprint_key(key)
-                    key_data: dict[str, Any] = {
-                        "provider": provider,
-                        "key_hash": key_hash,
-                        "key_masked": mask_key(key),
-                        "repo": repo,
-                        "commit": commit_sha,
-                        "url": item.get("html_url")
+                    key_data = self._make_finding(
+                        provider,
+                        key,
+                        confidence,
+                        severity,
+                        repo=repo,
+                        commit=commit_sha,
+                        url=item.get("html_url")
                         or f"https://github.com/{repo}/commit/{commit_sha}",
-                        "message": commit_msg[:120],
-                        "line": line_no,
-                        "column": col_no,
-                        "timestamp": safe_utc_now(),
-                        "confidence": round(confidence, 2),
-                        "severity": severity,
-                        "valid": None,
-                    }
-                    if self.args.store_raw_keys:
-                        key_data["key"] = key
+                        message=commit_msg.replace(key, mask_key(key))[:120],
+                        line=line_no,
+                        column=col_no,
+                    )
                     self.progress.add_key(key_data)
                     self._incr_stat(provider, repo)
                     keys_to_validate.append((key_data, key))
@@ -1184,15 +1238,15 @@ class APIAuditor:
             directory,
         )
         dir_path = Path(directory).resolve()
-        git_dir = dir_path / ".git"
-        if not git_dir.is_dir():
-            logger.error("Not a git repository: %s", directory)
-            return
 
         # One shared `git log` for all providers. Key extraction, findings, and
-        # checkpoints stay per provider.
+        # checkpoints stay per provider. No `.git` precheck: worktrees and
+        # submodules have .git as a file, and a subdirectory of a repo works
+        # too — let git itself decide.
         commits = await self._git_log(dir_path)
         if commits is None:
+            logger.error("Not a git repository or git log failed: %s", directory)
+            self.fatal_error = f"Not a git repository or git log failed: {directory}"
             return
         if not commits:
             logger.info("No commits found in %s", directory)
@@ -1208,6 +1262,7 @@ class APIAuditor:
 
         compiled = self._compile_providers(providers)
         if not compiled:
+            self.fatal_error = "No valid provider patterns to scan with"
             return
 
         # Keys are bucketed by provider index so validation stays grouped the
@@ -1255,28 +1310,21 @@ class APIAuditor:
 
                 async with self.lock:
                     bucket = keys_to_validate.setdefault(idx, [])
-                    for key, _context, confidence, severity, line_no, col_no in local_candidates:
-                        key_hash = fingerprint_key(key)
-                        key_data: dict[str, Any] = {
-                            "provider": provider_name,
-                            "key_hash": key_hash,
-                            "key_masked": mask_key(key),
-                            "repo": "local (git history)",
-                            "path": f"commit/{sha}",
-                            "url": f"file://{dir_path}",
-                            "commit": sha,
-                            "author": commit["author"],
-                            "date": commit["date"][:10],
-                            "message": commit["subject"][:120],
-                            "line": line_no,
-                            "column": col_no,
-                            "timestamp": safe_utc_now(),
-                            "confidence": round(confidence, 2),
-                            "severity": severity,
-                            "valid": None,
-                        }
-                        if self.args.store_raw_keys:
-                            key_data["key"] = key
+                    # No line/column: offsets into a diff are not file positions.
+                    for key, _context, confidence, severity, _line_no, _col_no in local_candidates:
+                        key_data = self._make_finding(
+                            provider_name,
+                            key,
+                            confidence,
+                            severity,
+                            repo="local (git history)",
+                            path=f"commit/{sha}",
+                            url=f"file://{dir_path}",
+                            commit=sha,
+                            author=commit["author"],
+                            date=commit["date"][:10],
+                            message=commit["subject"].replace(key, mask_key(key))[:120],
+                        )
                         self.progress.add_key(key_data)
                         self._incr_stat(provider_name, "local (git)")
                         bucket.append((key_data, key))
@@ -1403,12 +1451,40 @@ class APIAuditor:
                 stderr=asyncio.subprocess.PIPE,
                 cwd=str(dir_path),
             )
+
+            async def _read_capped() -> bytes | None:
+                buf = bytearray()
+                while True:
+                    chunk = await process.stdout.read(65536)  # type: ignore[union-attr]
+                    if not chunk:
+                        return bytes(buf)
+                    buf.extend(chunk)
+                    if len(buf) > MAX_GIT_DIFF_BYTES:
+                        return None
+
             try:
-                stdout_bytes, _ = await asyncio.wait_for(process.communicate(), timeout=30)
+                stdout_bytes = await asyncio.wait_for(_read_capped(), timeout=30)
             except TimeoutError:
                 process.kill()
                 await process.communicate()
                 logger.warning("git show timed out for %s", sha)
+                return None
+            if stdout_bytes is None:
+                process.kill()
+                await process.communicate()
+                logger.warning(
+                    "git show diff for %s exceeds %s bytes — treating as unreadable",
+                    sha,
+                    MAX_GIT_DIFF_BYTES,
+                )
+                return None
+            _, stderr_bytes = await process.communicate()
+            if process.returncode != 0:
+                logger.warning(
+                    "git show failed for %s: %s",
+                    sha,
+                    stderr_bytes.decode("utf-8", errors="replace").strip(),
+                )
                 return None
             return stdout_bytes.decode("utf-8", errors="replace")
         except FileNotFoundError:

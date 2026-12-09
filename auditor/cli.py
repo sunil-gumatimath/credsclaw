@@ -8,7 +8,13 @@ import warnings
 from pathlib import Path
 
 from auditor.config import DEFAULT_CONFIG_FILE, apply_config_to_parser
-from auditor.patterns import PROVIDER_CONFIGS
+from auditor.patterns import (
+    DEFAULT_CHECKPOINT_INTERVAL,
+    DEFAULT_CONFIDENCE_THRESHOLD,
+    DEFAULT_MAX_CONCURRENCY,
+    DEFAULT_VALIDATION_TIMEOUT,
+    PROVIDER_CONFIGS,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -181,35 +187,44 @@ Examples:
     perf.add_argument(
         "--max-concurrency",
         type=int,
-        default=10,
+        default=DEFAULT_MAX_CONCURRENCY,
         help="Max concurrent item processors",
     )
     perf.add_argument(
         "--dry-run",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
+        default=False,
         help="Search only; do not fetch contents or export findings",
     )
-    perf.add_argument("--resume", action="store_true", help="Continue from previous checkpoint")
+    perf.add_argument(
+        "--resume",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Continue from previous checkpoint",
+    )
     perf.add_argument(
         "--checkpoint-file", type=str, default="output/progress.json", help="Checkpoint file path"
     )
     perf.add_argument(
         "--since-checkpoint",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
+        default=False,
         help="Only process items newer than checkpoint timestamp",
     )
     perf.add_argument(
         "--checkpoint-interval",
         type=int,
-        default=25,
+        default=DEFAULT_CHECKPOINT_INTERVAL,
         help="Save checkpoint every N processed items",
     )
     perf.add_argument(
         "--timeout",
         type=int,
-        default=10,
+        default=DEFAULT_VALIDATION_TIMEOUT,
         help="Validation request timeout in seconds",
     )
+    # store_true on purpose: the flag name already is the negative form, so
+    # BooleanOptionalAction would invert what --no-ssl-verify means.
     perf.add_argument(
         "--no-ssl-verify",
         action="store_true",
@@ -232,16 +247,25 @@ Examples:
         help="Output file path (default: audit_results.{format})",
     )
     out.add_argument(
-        "--validate", action="store_true", help="Validate found keys against provider APIs"
+        "--validate",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Validate found keys against provider APIs",
     )
 
     # ── Security & Filtering ──────────────────────────────────────────
     sec = parser.add_argument_group("Security & Filtering")
     sec.add_argument(
-        "--store-raw-keys", action="store_true", help="Store raw keys in output (unsafe)"
+        "--store-raw-keys",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Store raw keys in output (unsafe)",
     )
     sec.add_argument(
-        "--encrypt-output", action="store_true", help="Encrypt output file using Fernet key"
+        "--encrypt-output",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Encrypt output file using Fernet key",
     )
     sec.add_argument(
         "--encryption-key",
@@ -252,7 +276,7 @@ Examples:
     sec.add_argument(
         "--confidence-threshold",
         type=float,
-        default=50.0,
+        default=DEFAULT_CONFIDENCE_THRESHOLD,
         help="Minimum confidence score (0-100) to report a key",
     )
     sec.add_argument(
@@ -296,7 +320,10 @@ def parse_args(argv: list[str] | None = None, config: dict | None = None) -> arg
 
     # Apply config file defaults first (CLI args will override later during parse)
     if config:
-        apply_config_to_parser(config, parser)
+        try:
+            apply_config_to_parser(config, parser)
+        except ValueError as exc:
+            parser.error(str(exc))
 
     args = parser.parse_args(argv)
 
@@ -319,11 +346,14 @@ def parse_args(argv: list[str] | None = None, config: dict | None = None) -> arg
         parser.error(f"invalid sort: {args.sort!r}")
 
     # Validate providers
-    if args.providers:
-        selected = [p.strip().lower() for p in args.providers.split(",") if p.strip()]
-        invalid = [p for p in selected if p not in PROVIDER_CONFIGS and p != "all"]
-        if invalid:
-            parser.error(f"unknown providers: {invalid}")
+    if not isinstance(args.providers, str) or not args.providers.strip():
+        parser.error("--providers must name at least one provider")
+    selected = [p.strip().lower() for p in args.providers.split(",") if p.strip()]
+    if not selected:
+        parser.error("--providers must name at least one provider")
+    invalid = [p for p in selected if p not in PROVIDER_CONFIGS and p != "all"]
+    if invalid:
+        parser.error(f"unknown providers: {invalid}")
 
     # Validation
     if args.recent_repos_days is not None:

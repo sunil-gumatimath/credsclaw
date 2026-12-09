@@ -59,7 +59,11 @@ async def main() -> None:
     # Load YAML config and parse args (config values act as defaults, CLI still wins).
     # Logging is set up after parsing so --help and invalid args exit without
     # creating output/audit.log as a side effect.
-    config = load_config(early_args.config)
+    try:
+        config = load_config(early_args.config)
+    except ValueError as exc:
+        logger.error("%s", exc)
+        sys.exit(2)
     args = parse_args(config=config)
 
     _setup_file_logging()
@@ -92,7 +96,12 @@ async def main() -> None:
 
         checkpoint_path = Path(args.checkpoint_file)
         processed_path = Path(f"{args.checkpoint_file}.processed")
-        if not args.resume and not args.since_checkpoint and checkpoint_path.exists():
+        if (
+            not args.resume
+            and not args.since_checkpoint
+            and not args.dry_run
+            and checkpoint_path.exists()
+        ):
             # The processed-identifier sidecar must go too: leaving it behind
             # would make the fresh scan skip everything it had already "seen".
             logger.warning(
@@ -134,6 +143,9 @@ async def main() -> None:
                         "No recently updated repositories found matching criteria. Exiting."
                     )
                     return
+                if auditor.fatal_error:
+                    logger.error(auditor.fatal_error)
+                    sys.exit(1)
 
             # Generate suffix list. A query suffix is either derived from:
             # 1. A single repo: `repo:owner/repo`
@@ -177,6 +189,8 @@ async def main() -> None:
                     logger.warning("Unknown provider: %s, skipping", provider_key)
                     continue
                 selected_configs.append(config_entry)
+            if not selected_configs:
+                raise ValueError("no valid providers selected")
 
             provider_tasks = []
             if args.mode == "local":
@@ -206,10 +220,12 @@ async def main() -> None:
                     else:
                         provider_tasks.append(auditor.audit_api_keys(name, query, pattern))
 
+            provider_failed = False
             if provider_tasks:
                 results = await asyncio.gather(*provider_tasks, return_exceptions=True)
                 for result in results:
                     if isinstance(result, Exception):
+                        provider_failed = True
                         logger.error("Provider task failed: %s", result, exc_info=result)
                 auditor.log_content_cache()
 
@@ -217,6 +233,15 @@ async def main() -> None:
             # loudly rather than let a broken token look like a clean result.
             if auditor.auth_error:
                 logger.error(auditor.auth_error)
+                sys.exit(1)
+            # Same rule for every other scan failure (bad target, failed
+            # pagination, crashed provider task): a partial scan must never
+            # look like a clean one to a CI gate.
+            if provider_failed:
+                logger.error("Scan incomplete: a provider task failed (see above)")
+                sys.exit(1)
+            if auditor.fatal_error:
+                logger.error(auditor.fatal_error)
                 sys.exit(1)
 
             if not args.dry_run:

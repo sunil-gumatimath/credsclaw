@@ -8,7 +8,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from auditor.scoring import fingerprint_key, mask_key
+from auditor.scoring import fingerprint_key, get_severity_level, mask_key
 from auditor.utils import safe_utc_now
 
 logger = logging.getLogger(__name__)
@@ -77,14 +77,21 @@ class ProgressTracker:
 
             # Backfill hashes from found_keys for backward compat with older checkpoints.
             for item in self.found_keys:
-                if not self.store_raw_keys:
-                    item.pop("key", None)
+                # Fingerprint legacy raw keys *before* stripping them: popping
+                # first would make the backfill branch unreachable and lose the
+                # finding's identity (exporters index key_hash directly).
+                raw_key = item.get("key")
                 if item.get("key_hash"):
                     self.seen_hashes.add(item["key_hash"])
-                elif item.get("key"):
-                    item["key_hash"] = fingerprint_key(item["key"])
-                    item["key_masked"] = mask_key(item["key"])
+                elif raw_key:
+                    item["key_hash"] = fingerprint_key(raw_key)
                     self.seen_hashes.add(item["key_hash"])
+                if raw_key and not item.get("key_masked"):
+                    item["key_masked"] = mask_key(raw_key)
+                if not self.store_raw_keys:
+                    item.pop("key", None)
+                item.setdefault("timestamp", self.checkpoint_timestamp or safe_utc_now())
+                item.setdefault("provider", "Unknown")
                 # Rehydrate per-location tracking from checkpoints written
                 # before occurrences existed.
                 key_hash = item.get("key_hash")
@@ -297,6 +304,14 @@ class ProgressTracker:
         if entry is not None:
             entry["locations"] = known
             entry["occurrences"] = len(known)
+            # A later sighting may score higher (richer context). Keep the
+            # strongest evidence so severity gates don't depend on scan order.
+            new_confidence = key_data.get("confidence")
+            if isinstance(new_confidence, (int, float)) and new_confidence > entry.get(
+                "confidence", 0
+            ):
+                entry["confidence"] = new_confidence
+                entry["severity"] = get_severity_level(float(new_confidence))
             self.entry_by_hash.setdefault(key_hash, entry)
 
     def occurrences(self, key_hash: str) -> int:

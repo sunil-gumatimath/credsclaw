@@ -294,9 +294,24 @@ async def test_discover_recent_repositories_success(tmp_path):
         assert repos == ["owner1/repo1", "owner2/repo2"]
         mock_request.assert_called_once()
         called_url = mock_request.call_args[0][0]
-        assert "pushed:>" in called_url
-        assert "language:python" in called_url
-        assert "stars:>=50" in called_url
+        # The whole query must be percent-encoded: raw interpolation let
+        # '+' in a language like C++ decode to a space server-side.
+        assert "pushed%3A%3E" in called_url
+        assert "language%3Apython" in called_url
+        assert "stars%3A%3E%3D50" in called_url
+
+
+@pytest.mark.asyncio
+async def test_discover_encodes_plus_sign_language(tmp_path):
+    args = _build_args(language="C++")
+    tracker = ProgressTracker(
+        checkpoint_file=str(tmp_path / "checkpoint.json"), store_raw_keys=False
+    )
+    auditor = APIAuditor("fake-token", RateLimiter(), tracker, args)
+    with patch.object(auditor, "request_with_retry", return_value={"items": []}) as mock_request:
+        await auditor.discover_recent_repositories(7)
+    called_url = mock_request.call_args[0][0]
+    assert "C%2B%2B" in called_url
 
 
 @pytest.mark.asyncio
@@ -1049,9 +1064,7 @@ async def test_local_tree_matches_per_provider_passes(tmp_path):
     # Assembled from fragments on purpose: a contiguous literal here is a
     # syntactically valid key, and the project's own self-scan flags it (the CI
     # gate is scoped to auditor/ for exactly this reason).
-    (tmp_path / "google.env").write_text(
-        "GOOGLE_AI_KEY=" + "AIza" + "a" * 35, encoding="utf-8"
-    )
+    (tmp_path / "google.env").write_text("GOOGLE_AI_KEY=" + "AIza" + "a" * 35, encoding="utf-8")
     (tmp_path / "noise.py").write_text(f"# example placeholder {openai_key}\n", encoding="utf-8")
 
     checkpoint = _unique_checkpoint(tmp_path)
@@ -1212,8 +1225,8 @@ async def test_code_mode_fetch_failure_is_not_marked_processed(tmp_path):
     _wire_code_mode(auditor, fail_fetch)
     await auditor.audit_api_keys("OpenAI", "sk-", r"sk-[A-Za-z0-9]{48}")
 
-    assert "OpenAI/acme/app/.env" not in tracker.processed
-    assert auditor.skipped_items == ["OpenAI/acme/app/.env"]
+    assert "OpenAI/acme/app/.env@sha-v1" not in tracker.processed
+    assert auditor.skipped_items == ["OpenAI/acme/app/.env@sha-v1"]
 
 
 @pytest.mark.asyncio
@@ -1228,5 +1241,325 @@ async def test_code_mode_empty_file_is_marked_processed(tmp_path):
     _wire_code_mode(auditor, empty_fetch)
     await auditor.audit_api_keys("OpenAI", "sk-", r"sk-[A-Za-z0-9]{48}")
 
-    assert "OpenAI/acme/app/.env" in tracker.processed
+    assert "OpenAI/acme/app/.env@sha-v1" in tracker.processed
     assert auditor.skipped_items == []
+
+
+# ~~~ Audit regression tests ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+
+def _audit_key():
+    import string
+
+    valid = string.ascii_letters + string.digits
+    return "sk-" + "".join(valid[(i * 17) % len(valid)] for i in range(48))
+
+
+@pytest.mark.asyncio
+async def test_search_github_commits_omits_sort_param(tmp_path):
+    """Commit search rejects sort=indexed (code-search-only value) with 422;
+    sending it made every commits query return nothing."""
+    args = _build_args()
+    tracker = ProgressTracker(checkpoint_file=str(tmp_path / "progress.json"))
+    auditor = APIAuditor("t", RateLimiter(), tracker, args)
+    captured: list[str] = []
+
+    async def fake_retry(url, headers=None):
+        captured.append(url)
+        return {"items": []}
+
+    auditor.request_with_retry = fake_retry  # type: ignore[method-assign]
+    await auditor.search_github_commits("sk-", 1)
+    assert captured and "/search/commits" in captured[0]
+    assert "sort=" not in captured[0]
+
+
+@pytest.mark.asyncio
+async def test_commit_message_scan_redacts_raw_key_in_message(tmp_path):
+    """The stored commit message must not carry the raw key when
+    store_raw_keys is False."""
+    import json
+
+    key = _audit_key()
+    args = _build_args(dry_run=False, confidence_threshold=40.0)
+    tracker = ProgressTracker(checkpoint_file=str(tmp_path / "progress.json"), store_raw_keys=False)
+    auditor = APIAuditor("t", RateLimiter(), tracker, args)
+    item = {
+        "repository": {"full_name": "acme/app", "updated_at": "2026-01-01T00:00:00Z"},
+        "sha": "abc1234",
+        "html_url": "https://github.com/acme/app/commit/abc1234",
+        "commit": {
+            "message": f"oops OPENAI_API_KEY={key} please rotate",
+            "author": {"date": "2026-01-01T00:00:00Z", "name": "A", "email": "a@b.c"},
+            "committer": {"date": "2026-01-01T00:00:00Z"},
+        },
+    }
+
+    async def fake_search(query, page=1):
+        return {"items": [item]} if page == 1 else None
+
+    async def fake_sync():
+        return None
+
+    auditor.search_github_commits = fake_search  # type: ignore[method-assign]
+    auditor._fetch_initial_rate_limit = fake_sync  # type: ignore[method-assign]
+    await auditor.audit_commit_messages("OpenAI", "sk-", OPENAI_KEY_PATTERN)
+
+    assert len(tracker.found_keys) == 1
+    assert "key" not in tracker.found_keys[0]
+    assert key not in json.dumps(tracker.found_keys)
+    assert auditor.fatal_error is None
+
+
+@pytest.mark.asyncio
+async def test_code_search_pagination_failure_sets_fatal_error(tmp_path):
+    """A failed page 2 means partial results: record fatal_error so main()
+    exits 1 instead of reporting a clean scan."""
+    args = _build_args(dry_run=False, max_pages=None)
+    tracker = ProgressTracker(checkpoint_file=str(tmp_path / "progress.json"))
+    auditor = APIAuditor("t", RateLimiter(), tracker, args)
+
+    async def fake_search(query, page=1):
+        if page == 1:
+            return {"items": [_code_hit_env() for _ in range(100)]}
+        return None  # page 2 fetch failed
+
+    async def fake_sync():
+        return None
+
+    auditor.search_github_code = fake_search  # type: ignore[method-assign]
+    auditor._fetch_initial_rate_limit = fake_sync  # type: ignore[method-assign]
+    auditor.get_file_content = AsyncMock(return_value="")  # type: ignore[method-assign]
+    await auditor.audit_api_keys("OpenAI", "sk-", OPENAI_KEY_PATTERN)
+    assert auditor.fatal_error is not None
+
+
+@pytest.mark.asyncio
+async def test_code_resume_refetches_when_blob_sha_changes(tmp_path):
+    """Same path, new blob SHA (file edited): resume must not skip it."""
+    import string
+
+    valid = string.ascii_letters + string.digits
+    old_key = "sk-" + "".join(valid[(i * 17) % len(valid)] for i in range(48))
+    new_key = "sk-" + "".join(valid[(i * 17 + 9) % len(valid)] for i in range(48))
+    checkpoint = _unique_checkpoint(tmp_path)
+    args = _build_args(dry_run=False, confidence_threshold=40.0)
+    state = {"sha": "sha-v1", "fetches": 0}
+    contents = {
+        "sha-v1": f"OPENAI_API_KEY={old_key}",
+        "sha-v2": f"OPENAI_API_KEY={new_key}",
+    }
+
+    first = ProgressTracker(checkpoint_file=str(checkpoint))
+    first_auditor = APIAuditor("t", RateLimiter(), first, args)
+    _stub_code_network(first_auditor, contents, state)
+    await first_auditor.audit_api_keys("OpenAI", "sk-", OPENAI_KEY_PATTERN)
+    assert state["fetches"] == 1
+    assert len(first.found_keys) == 1
+
+    state["sha"] = "sha-v2"
+    resumed = ProgressTracker(checkpoint_file=str(checkpoint))
+    resumed_auditor = APIAuditor("t", RateLimiter(), resumed, args)
+    _stub_code_network(resumed_auditor, contents, state)
+    await resumed_auditor.audit_api_keys("OpenAI", "sk-", OPENAI_KEY_PATTERN)
+    assert state["fetches"] == 2, "edited file was skipped on resume"
+    assert len(resumed.found_keys) == 2
+
+
+@pytest.mark.asyncio
+async def test_local_resume_rescans_changed_file(tmp_path):
+    """A local file edited since the checkpoint must be rescanned on resume."""
+    import os
+
+    key = _audit_key()
+    env_file = tmp_path / "app.env"
+    env_file.write_text("hello\n", encoding="utf-8")
+    checkpoint = str(tmp_path / "progress.json")
+    args = _build_args(dry_run=False, confidence_threshold=40.0)
+
+    first = ProgressTracker(checkpoint_file=checkpoint)
+    first_auditor = APIAuditor("t", RateLimiter(), first, args)
+    await first_auditor.audit_local_directory("OpenAI", OPENAI_KEY_PATTERN, str(tmp_path))
+    assert first.found_keys == []
+
+    env_file.write_text(f"OPENAI_API_KEY={key}\n", encoding="utf-8")
+    st = env_file.stat()
+    os.utime(env_file, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+
+    resumed = ProgressTracker(checkpoint_file=checkpoint)
+    resumed_auditor = APIAuditor("t", RateLimiter(), resumed, args)
+    await resumed_auditor.audit_local_directory("OpenAI", OPENAI_KEY_PATTERN, str(tmp_path))
+    assert len(resumed.found_keys) == 1
+
+
+@pytest.mark.asyncio
+async def test_local_scan_skips_symlinked_directory(tmp_path):
+    """A symlinked dir inside the target must not pull outside files in."""
+    import os
+
+    key = _audit_key()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.env").write_text(f"OPENAI_API_KEY={key}\n", encoding="utf-8")
+    target = tmp_path / "target"
+    target.mkdir()
+    link = target / "linked"
+    try:
+        os.symlink(outside, link, target_is_directory=True)
+    except OSError:
+        if os.name != "nt":
+            pytest.skip("symlink creation not permitted")
+        # Windows fallback: a junction needs no privilege and rglob treats
+        # it like a symlinked directory on Python 3.11/3.12.
+        result = subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(link), str(outside)], capture_output=True
+        )
+        if result.returncode != 0:
+            pytest.skip("symlink/junction creation not permitted")
+
+    args = _build_args(dry_run=False, confidence_threshold=40.0)
+    tracker = ProgressTracker(checkpoint_file=str(tmp_path / "progress.json"))
+    auditor = APIAuditor("t", RateLimiter(), tracker, args)
+    await auditor.audit_local_directory("OpenAI", OPENAI_KEY_PATTERN, str(target))
+    assert tracker.found_keys == []
+
+
+@pytest.mark.asyncio
+async def test_git_show_returns_none_on_git_failure(tmp_path):
+    """Exit code != 0 from git show means 'unreadable', not 'empty diff'."""
+    args = _build_args()
+    tracker = ProgressTracker(checkpoint_file=str(tmp_path / "progress.json"))
+    auditor = APIAuditor("t", RateLimiter(), tracker, args)
+    result = await auditor._git_show(tmp_path, "deadbeef1")
+    assert result is None
+
+
+@pytest.mark.asyncio
+async def test_git_show_oversize_diff_returns_none(tmp_path):
+    """Diffs over the size cap are skipped (None), not loaded whole."""
+    key_file = tmp_path / "big.txt"
+    subprocess.run(["git", "init"], cwd=str(tmp_path), capture_output=True)
+    subprocess.run(["git", "config", "user.email", "t@t.t"], cwd=str(tmp_path), capture_output=True)
+    subprocess.run(["git", "config", "user.name", "T"], cwd=str(tmp_path), capture_output=True)
+    key_file.write_text("small\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=str(tmp_path), capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=str(tmp_path), capture_output=True)
+    key_file.write_text(("a" * 999 + "\n") * 6000, encoding="utf-8")  # ~6 MB diff
+    subprocess.run(["git", "add", "."], cwd=str(tmp_path), capture_output=True)
+    subprocess.run(["git", "commit", "-m", "big"], cwd=str(tmp_path), capture_output=True)
+    sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=str(tmp_path), capture_output=True, text=True
+    ).stdout.strip()
+
+    args = _build_args()
+    tracker = ProgressTracker(checkpoint_file=str(tmp_path / "progress.json"))
+    auditor = APIAuditor("t", RateLimiter(), tracker, args)
+    assert sha and await auditor._git_show(tmp_path, sha) is None
+
+
+def _init_repo_with_key(tmp_path, key, subject="feat: add key"):
+    subprocess.run(["git", "init"], cwd=str(tmp_path), capture_output=True)
+    subprocess.run(["git", "config", "user.email", "t@t.t"], cwd=str(tmp_path), capture_output=True)
+    subprocess.run(["git", "config", "user.name", "T"], cwd=str(tmp_path), capture_output=True)
+    (tmp_path / "app.env").write_text(f"OPENAI_API_KEY={key}\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=str(tmp_path), capture_output=True)
+    subprocess.run(["git", "commit", "-m", subject], cwd=str(tmp_path), capture_output=True)
+
+
+@pytest.mark.asyncio
+async def test_git_history_works_in_worktree(tmp_path):
+    """A linked worktree has .git as a *file*; git-history must accept it."""
+    key = _audit_key()
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_repo_with_key(repo, key)
+    wt = tmp_path / "wt"
+    subprocess.run(["git", "worktree", "add", str(wt)], cwd=str(repo), capture_output=True)
+    assert wt.exists()
+
+    args = _build_args(dry_run=False, confidence_threshold=40.0)
+    tracker = ProgressTracker(checkpoint_file=str(tmp_path / "cp.json"))
+    auditor = APIAuditor("", RateLimiter(), tracker, args)
+    await auditor.audit_git_history("OpenAI", OPENAI_KEY_PATTERN, str(wt))
+    assert auditor.fatal_error is None
+    assert len(tracker.found_keys) == 1
+
+
+@pytest.mark.asyncio
+async def test_git_history_redacts_key_in_subject(tmp_path):
+    """The stored commit subject must not carry the raw key."""
+    import json
+
+    key = _audit_key()
+    _init_repo_with_key(tmp_path, key, subject=f"oops {key}")
+    args = _build_args(dry_run=False, confidence_threshold=40.0)
+    tracker = ProgressTracker(checkpoint_file=str(tmp_path / "cp.json"))
+    auditor = APIAuditor("", RateLimiter(), tracker, args)
+    await auditor.audit_git_history("OpenAI", OPENAI_KEY_PATTERN, str(tmp_path))
+    assert len(tracker.found_keys) == 1
+    assert key not in json.dumps(tracker.found_keys)
+
+
+@pytest.mark.asyncio
+async def test_git_history_finding_has_no_diff_line(tmp_path):
+    """Line/column from counting diff lines are meaningless; omit them."""
+    key = _audit_key()
+    filler = "\n".join(f"line {i}" for i in range(49))
+    subprocess.run(["git", "init"], cwd=str(tmp_path), capture_output=True)
+    subprocess.run(["git", "config", "user.email", "t@t.t"], cwd=str(tmp_path), capture_output=True)
+    subprocess.run(["git", "config", "user.name", "T"], cwd=str(tmp_path), capture_output=True)
+    (tmp_path / "app.env").write_text(f"{filler}\nOPENAI_API_KEY={key}\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=str(tmp_path), capture_output=True)
+    subprocess.run(["git", "commit", "-m", "add"], cwd=str(tmp_path), capture_output=True)
+
+    args = _build_args(dry_run=False, confidence_threshold=40.0)
+    tracker = ProgressTracker(checkpoint_file=str(tmp_path / "cp.json"))
+    auditor = APIAuditor("", RateLimiter(), tracker, args)
+    await auditor.audit_git_history("OpenAI", OPENAI_KEY_PATTERN, str(tmp_path))
+    assert len(tracker.found_keys) == 1
+    assert "line" not in tracker.found_keys[0]
+    assert "column" not in tracker.found_keys[0]
+
+
+@pytest.mark.asyncio
+async def test_request_with_retry_403_then_success(tmp_path):
+    """403 with backoff then 200: the retry path returns the payload."""
+    import aiohttp
+
+    args = _build_args()
+    tracker = ProgressTracker(checkpoint_file=str(tmp_path / "progress.json"))
+    auditor = APIAuditor("t", RateLimiter(), tracker, args)
+
+    class _Resp:
+        def __init__(self, status):
+            self.status = status
+            self.headers = {}
+
+        async def json(self):
+            return {"items": []}
+
+        def raise_for_status(self):
+            if self.status >= 400:
+                req = aiohttp.RequestInfo(
+                    "GET", "https://api.github.com/", headers={}, url="https://api.github.com/"
+                )
+                raise aiohttp.ClientResponseError(req, (), self.status, "err")
+
+    statuses = iter([403, 200])
+
+    def fake_get(*_a, **_k):
+        cm = AsyncMock()
+        cm.__aenter__ = AsyncMock(return_value=_Resp(next(statuses)))
+        cm.__aexit__ = AsyncMock(return_value=False)
+        return cm
+
+    auditor.session = type("_S", (), {"get": fake_get})()
+    slept: list[float] = []
+
+    async def fake_sleep(delay):
+        slept.append(delay)
+
+    with patch("auditor.scanner.asyncio.sleep", fake_sleep):
+        result = await auditor.request_with_retry("https://api.github.com/rate_limit")
+    assert result == {"items": []}
+    assert slept == [1]
