@@ -75,10 +75,30 @@ def test_parse_args_output_file_default():
 
 def test_parse_args_with_config():
     """parse_args should accept config dict and apply defaults."""
-    config = {"mode": "local", "providers": "google"}
+    config = {"mode": "local", "dir": ".", "providers": "google"}
     args = parse_args([], config=config)
     assert args.mode == "local"
+    assert args.dir == "."
     assert args.providers == "google"
+
+
+def test_parse_args_requires_dir_for_local_and_git_history():
+    """local/git-history without --dir must fail during parsing (exit 2)."""
+    import pytest
+
+    for mode in ("local", "git-history"):
+        with pytest.raises(SystemExit) as excinfo:
+            parse_args(["--mode", mode])
+        assert excinfo.value.code == 2
+
+        args = parse_args(["--mode", mode, "--dir", "."])
+        assert args.dir == "."
+
+
+def test_output_file_help_mentions_output_directory():
+    parser = build_arg_parser()
+    action = next(a for a in parser._actions if a.dest == "output_file")
+    assert "default: output/audit_results.{format}" in action.help
 
 
 def test_parse_args_cli_overrides_config():

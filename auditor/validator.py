@@ -97,7 +97,9 @@ async def _validate_bearer(
     request_headers.setdefault("Authorization", f"Bearer {key}")
 
     async def _do(s: aiohttp.ClientSession) -> bool | None:
-        async with s.request(method, url, headers=request_headers) as response:
+        async with s.request(
+            method, url, headers=request_headers, allow_redirects=False
+        ) as response:
             if response.content_length is not None and response.content_length > 1_000_000:
                 return None
             return interpret(response.status, dict(response.headers))

@@ -342,6 +342,17 @@ class APIAuditor:
 
                     response.raise_for_status()
                     return await response.json()  # type: ignore[no-any-return]
+            except aiohttp.ClientResponseError as exc:
+                # 4xx (other than 401/403/404/429, handled above) is a
+                # permanent client error: retrying just burns time and quota.
+                if 400 <= exc.status < 500:
+                    logger.error("Request failed for %s (status %s): %s", url, exc.status, exc)
+                    return None
+                logger.error("Request error for %s: %s", url, exc)
+                if attempt < self.rate_limiter.max_retries - 1:
+                    await self.rate_limiter.exponential_backoff(attempt)
+                    continue
+                return None
             except aiohttp.ClientError as exc:
                 logger.error("Request error for %s: %s", url, exc)
                 if attempt < self.rate_limiter.max_retries - 1:
@@ -754,7 +765,7 @@ class APIAuditor:
             try:
                 await process_func(file_path)
             except Exception as exc:
-                logger.debug("Local file processing failed for %s: %s", file_path, exc)
+                self._note_skipped(str(file_path), f"local file processing failed ({exc})")
 
     async def _wrap_git_commit(
         self,
@@ -773,7 +784,7 @@ class APIAuditor:
             try:
                 await process_func(commit, sha, targets)
             except Exception as exc:
-                logger.debug("Git-history commit failed for %s: %s", sha, exc)
+                self._note_skipped(sha, f"git-history commit processing failed ({exc})")
 
     @staticmethod
     def _is_symlink_or_junction(path: Path) -> bool:
@@ -840,7 +851,7 @@ class APIAuditor:
         allowed_extensions = None
         if self.args.extensions:
             allowed_extensions = {
-                f".{ext.lstrip('.')}" for ext in parse_csv_arg(self.args.extensions)
+                f".{ext.lstrip('.').lower()}" for ext in parse_csv_arg(self.args.extensions)
             }
 
         all_files: list[Path] = []
@@ -917,6 +928,13 @@ class APIAuditor:
                 valid = by_hash.get(key_hash)
                 async with self.lock:
                     key_data["valid"] = valid
+                    # add_key may have merged this sighting into an existing
+                    # finding and discarded *key_data*. Update the canonical
+                    # entry too, or the verdict is lost on resumed/duplicate
+                    # scans.
+                    canonical = self.progress.entry_by_hash.get(key_hash)
+                    if canonical is not None:
+                        canonical["valid"] = valid
                     self._record_validation(provider, valid)
 
     # ------------------------------------------------------------------
@@ -976,7 +994,12 @@ class APIAuditor:
                 try:
                     await process_func(item, keys_to_validate)
                 except Exception as exc:
-                    logger.debug("Item processing failed for %s: %s", provider, exc)
+                    identifier = provider
+                    if isinstance(item, dict):
+                        identifier = str(
+                            item.get("html_url") or item.get("path") or item.get("sha") or provider
+                        )
+                    self._note_skipped(identifier, f"item processing failed ({exc})")
 
         tasks = [asyncio.create_task(_wrapped(item)) for item in items]
         iterator = asyncio.as_completed(tasks)

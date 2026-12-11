@@ -224,7 +224,9 @@ def test_config_invalid_sort_is_rejected():
 def test_config_valid_enum_values_are_accepted():
     from auditor import parse_args
 
-    args = parse_args([], config={"mode": "local", "output_format": "html", "sort": "indexed"})
+    args = parse_args(
+        [], config={"mode": "local", "dir": ".", "output_format": "html", "sort": "indexed"}
+    )
     assert args.mode == "local"
     assert args.output_format == "html"
     assert args.sort == "indexed"

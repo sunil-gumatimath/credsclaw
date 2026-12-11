@@ -454,8 +454,8 @@ def export_sarif_results(
                                         ),
                                     },
                                     "region": {
-                                        "startLine": max(1, key_data.get("line", 1)),
-                                        "startColumn": max(1, key_data.get("column", 1)),
+                                        "startLine": max(1, key_data.get("line") or 1),
+                                        "startColumn": max(1, key_data.get("column") or 1),
                                     },
                                 }
                             }

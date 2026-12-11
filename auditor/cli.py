@@ -244,7 +244,7 @@ Examples:
         "--output-file",
         type=str,
         default="",
-        help="Output file path (default: audit_results.{format})",
+        help="Output file path (default: output/audit_results.{format})",
     )
     out.add_argument(
         "--validate",
@@ -340,6 +340,10 @@ def parse_args(argv: list[str] | None = None, config: dict | None = None) -> arg
     # defaults and bypass argparse's choices check, so verify them here too.
     if args.mode not in ("code", "commits", "local", "git-history"):
         parser.error(f"invalid mode: {args.mode!r}")
+    # Validate before main() touches the checkpoint: a missing --dir used to
+    # delete an existing checkpoint and only then fail.
+    if args.mode in ("local", "git-history") and not args.dir:
+        parser.error(f"argument --dir is required for mode {args.mode!r}")
     if args.output_format not in ("json", "csv", "txt", "html", "sarif"):
         parser.error(f"invalid output_format: {args.output_format!r}")
     if args.sort not in ("indexed",):

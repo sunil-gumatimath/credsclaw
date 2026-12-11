@@ -80,7 +80,10 @@ async def main() -> None:
     logger.info("Validate: %s", args.validate)
     logger.info("Dry run: %s", args.dry_run)
     logger.info("Max concurrency: %s", args.max_concurrency)
-    logger.info("Parallel providers: %s", "yes" if len(parse_csv_arg(args.providers)) > 1 else "no")
+    providers_for_log = parse_csv_arg(args.providers)
+    if "all" in providers_for_log:
+        providers_for_log = list(PROVIDER_CONFIGS.keys())
+    logger.info("Parallel providers: %s", "yes" if len(providers_for_log) > 1 else "no")
     logger.info("Store raw keys: %s", args.store_raw_keys)
     logger.info("Encrypt output: %s", args.encrypt_output)
     logger.info("Output format: %s", args.output_format)

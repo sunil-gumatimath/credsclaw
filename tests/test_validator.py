@@ -145,6 +145,23 @@ async def test_validate_bearer_scenarios():
     assert res429 is None
 
 
+@pytest.mark.asyncio
+async def test_validate_bearer_disables_redirects():
+    """Redirects must not let a request escape ALLOWED_VALIDATION_HOSTS."""
+    mock_resp = MagicMock()
+    mock_resp.status = 200
+    mock_resp.content_length = 100
+    mock_resp.headers = {}
+
+    session = MagicMock()
+    session.request.return_value.__aenter__ = AsyncMock(return_value=mock_resp)
+    session.request.return_value.__aexit__ = AsyncMock(return_value=None)
+
+    await _validate_bearer("https://api.openai.com/v1/models", "sk-test", 5, False, session)
+
+    assert session.request.call_args.kwargs["allow_redirects"] is False
+
+
 # ~~~ Provider validator functions ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 
@@ -248,6 +265,34 @@ async def test_verdict_false_is_also_fanned_out(tmp_path, monkeypatch):
 
     assert all(e["valid"] is False for e in entries)
     assert auditor.stats_by_provider["OpenAI"]["validated_false"] == 2
+
+
+@pytest.mark.asyncio
+async def test_verdict_updates_canonical_entry_for_duplicate_sighting(tmp_path, monkeypatch):
+    """A merged (discarded) duplicate must still get its verdict on the real entry.
+
+    Regression: on a resumed scan the sighting dict is discarded by add_key,
+    so setting ``valid`` on it left the canonical finding without a verdict.
+    """
+    _patch_session(monkeypatch)
+
+    async def fake_validator(key, timeout=10, no_ssl_verify=False, session=None):
+        return True
+
+    monkeypatch.setitem(scanner_module.VALIDATION_MAP, "OpenAI", fake_validator)
+
+    tracker = ProgressTracker(checkpoint_file=str(tmp_path / "progress.json"))
+    canonical = _entry("hashA")
+    tracker.add_key(canonical)
+    duplicate = _entry("hashA")
+    assert duplicate is not canonical
+
+    auditor = APIAuditor("t", RateLimiter(), tracker, _build_args())
+    await auditor.batch_validate_keys([(duplicate, "rawA")], "OpenAI")
+
+    assert tracker.found_keys[0]["valid"] is True
+    assert canonical["valid"] is True
+    assert duplicate["valid"] is True
 
 
 @pytest.mark.asyncio

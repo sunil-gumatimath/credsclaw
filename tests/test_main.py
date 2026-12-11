@@ -1,4 +1,5 @@
 import inspect
+import logging
 from unittest.mock import patch
 
 import pytest
@@ -38,6 +39,45 @@ async def test_main_exits_1_on_missing_local_dir(tmp_path, monkeypatch):
     ):
         await main()
     assert excinfo.value.code == 1
+
+
+@pytest.mark.asyncio
+async def test_missing_dir_exits_2_without_deleting_checkpoint(tmp_path, monkeypatch):
+    """A missing --dir must fail during parsing, before the checkpoint is touched."""
+    monkeypatch.chdir(tmp_path)
+    checkpoint = tmp_path / "output" / "progress.json"
+    checkpoint.parent.mkdir()
+    checkpoint.write_text("{}", encoding="utf-8")
+    with (
+        patch("sys.argv", ["auditor", "--mode", "local", "--providers", "openai"]),
+        pytest.raises(SystemExit) as excinfo,
+    ):
+        await main()
+    assert excinfo.value.code == 2
+    assert checkpoint.read_text(encoding="utf-8") == "{}"
+    assert not (tmp_path / "output" / "audit.log").exists()
+
+
+@pytest.mark.asyncio
+async def test_parallel_providers_logged_after_expanding_all(tmp_path, monkeypatch, caplog):
+    """'all' is expanded before deciding whether providers run in parallel."""
+    monkeypatch.chdir(tmp_path)
+    caplog.set_level(logging.INFO)
+    with patch(
+        "sys.argv",
+        [
+            "auditor",
+            "--mode",
+            "local",
+            "--dir",
+            str(tmp_path),
+            "--providers",
+            "all",
+            "--dry-run",
+        ],
+    ):
+        await main()
+    assert "Parallel providers: yes" in caplog.text
 
 
 @pytest.mark.asyncio

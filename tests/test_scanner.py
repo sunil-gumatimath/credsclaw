@@ -1248,6 +1248,113 @@ async def test_code_mode_empty_file_is_marked_processed(tmp_path):
 # ~~~ Audit regression tests ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 
+def test_extensions_filter_is_case_insensitive(tmp_path):
+    """--extensions PY,JS must match .py and .js files."""
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "b.js").write_text("let x = 1\n", encoding="utf-8")
+    (tmp_path / "c.md").write_text("# docs\n", encoding="utf-8")
+
+    args = _build_args(extensions="PY,JS")
+    tracker = ProgressTracker(checkpoint_file=str(tmp_path / "progress.json"))
+    auditor = APIAuditor("t", RateLimiter(), tracker, args)
+
+    discovered = auditor._discover_local_files(tmp_path)
+    assert {p.name for p in discovered} == {"a.py", "b.js"}
+
+
+@pytest.mark.asyncio
+async def test_request_with_retry_does_not_retry_permanent_4xx(tmp_path):
+    """A 400/422 is permanent: fail immediately instead of backing off."""
+    import aiohttp
+
+    args = _build_args()
+    tracker = ProgressTracker(checkpoint_file=str(tmp_path / "progress.json"))
+    auditor = APIAuditor("t", RateLimiter(), tracker, args)
+
+    class _Resp:
+        status = 400
+        headers = {}
+
+        def raise_for_status(self):
+            from multidict import CIMultiDict, CIMultiDictProxy
+            from yarl import URL
+
+            req = aiohttp.RequestInfo(
+                URL("https://api.github.com/"),
+                "GET",
+                CIMultiDictProxy(CIMultiDict()),
+            )
+            raise aiohttp.ClientResponseError(req, (), status=400, message="Bad Request")
+
+    cm = AsyncMock()
+    cm.__aenter__ = AsyncMock(return_value=_Resp())
+    cm.__aexit__ = AsyncMock(return_value=False)
+
+    calls = []
+
+    def fake_get(*_a, **_k):
+        calls.append(1)
+        return cm
+
+    auditor.session = type("_S", (), {"get": fake_get})()
+    slept: list[float] = []
+
+    async def fake_sleep(delay):
+        slept.append(delay)
+
+    with patch("auditor.scanner.asyncio.sleep", fake_sleep):
+        result = await auditor.request_with_retry("https://api.github.com/search/code?q=x")
+
+    assert result is None
+    assert calls == [1]
+    assert slept == []
+
+
+@pytest.mark.asyncio
+async def test_run_item_loop_records_unexpected_exception(tmp_path, caplog):
+    """An unexpected per-item error must be recorded, not swallowed at DEBUG."""
+    caplog.set_level(logging.WARNING)
+    args = _build_args(dry_run=False)
+    tracker = ProgressTracker(checkpoint_file=str(tmp_path / "progress.json"))
+    auditor = APIAuditor("t", RateLimiter(), tracker, args)
+
+    async def boom(item, bucket):
+        raise RuntimeError("kaboom")
+
+    await auditor._run_item_loop([{"path": "secret.env"}], "OpenAI", "", boom, description="test")
+
+    assert len(auditor.skipped_items) == 1
+    assert "secret.env" in auditor.skipped_items[0]
+    assert any("kaboom" in message for message in caplog.messages)
+
+
+@pytest.mark.asyncio
+async def test_wrap_local_file_records_unexpected_exception(tmp_path):
+    args = _build_args(dry_run=False)
+    tracker = ProgressTracker(checkpoint_file=str(tmp_path / "progress.json"))
+    auditor = APIAuditor("t", RateLimiter(), tracker, args)
+
+    async def boom(path):
+        raise RuntimeError("local boom")
+
+    path = tmp_path / "x.env"
+    await auditor._wrap_local_file(path, boom)
+    assert auditor.skipped_items == [str(path)]
+
+
+@pytest.mark.asyncio
+async def test_wrap_git_commit_records_unexpected_exception(tmp_path):
+    args = _build_args(dry_run=False)
+    tracker = ProgressTracker(checkpoint_file=str(tmp_path / "progress.json"))
+    auditor = APIAuditor("t", RateLimiter(), tracker, args)
+
+    async def boom(commit, sha, targets):
+        raise RuntimeError("git boom")
+
+    await auditor._wrap_git_commit(boom, {"sha": "abc1234"}, "abc1234", [])
+    assert auditor.skipped_items == ["abc1234"]
+
+
 def _audit_key():
     import string
 

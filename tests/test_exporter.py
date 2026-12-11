@@ -285,6 +285,32 @@ def test_export_sarif_results_populated(tmp_path):
     assert run["results"][0]["locations"][0]["physicalLocation"]["region"]["startLine"] == 10
 
 
+def test_export_sarif_none_line_and_column_default_to_1(tmp_path):
+    """A finding without positions (git history) must still produce a valid region."""
+    tracker = ProgressTracker(checkpoint_file="")
+    tracker.add_key(
+        {
+            "provider": "OpenAI",
+            "key_hash": "hash-no-position",
+            "key_masked": "sk-…",
+            "path": "commit/abc123",
+            "timestamp": "2026-01-01T00:00:00",
+            "confidence": 80.0,
+            "severity": "HIGH",
+            "valid": None,
+            "line": None,
+            "column": None,
+        }
+    )
+    out_file = tmp_path / "report.sarif"
+    export_sarif_results(tracker, str(out_file))
+    region = json.loads(out_file.read_text(encoding="utf-8"))["runs"][0]["results"][0]["locations"][
+        0
+    ]["physicalLocation"]["region"]
+    assert region["startLine"] == 1
+    assert region["startColumn"] == 1
+
+
 def test_export_sarif_results_encryption(tmp_path):
     from cryptography.fernet import Fernet
 
